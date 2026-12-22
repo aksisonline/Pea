@@ -70,7 +70,7 @@ public enum Tools {
 
         let stamp = dir.appendingPathComponent(".last-update").path
         if let d = try? fm.attributesOfItem(atPath: stamp)[.modificationDate] as? Date, -d.timeIntervalSinceNow < 86_400 { return }
-        _ = await capture(copy, ["-U", "--no-warnings"], timeout: 120)
+        _ = await captureYtDlp(copy, ["-U", "--no-warnings"], timeout: 120)
         fm.createFile(atPath: stamp, contents: Data())
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: stamp)
     }
@@ -104,21 +104,60 @@ public enum Tools {
         return s.isEmpty ? nil : s
     }
 
-    static func captureData(_ bin: String, _ args: [String], stdin: Data? = nil, timeout: TimeInterval = 25) async -> Data? {
+    /// `capture` for yt-dlp runs that go online: retries with the other certificates on a certificate failure.
+    static func captureYtDlp(_ bin: String, _ args: [String], timeout: TimeInterval = 25) async -> String? {
+        func attempt(system: Bool) async -> (output: String?, certificateFailure: Bool) {
+            let trust = Certificates.ytdlp(system: system, environment: environment)
+            let errors = ErrorText()
+            let data = await captureData(bin, trust.arguments + args, timeout: timeout,
+                                         environment: trust.environment, errors: errors)
+            let s = data.map { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+            return (s?.isEmpty == false ? s : nil, Certificates.isFailure(errors.text))
+        }
+        let system = Certificates.useSystem
+        let first = await attempt(system: system)
+        guard first.certificateFailure else { return first.output }
+        let second = await attempt(system: !system)
+        if !second.certificateFailure { Certificates.useSystem = !system }
+        return second.output
+    }
+
+    /// A child's stderr, filled by the time `captureData` returns.
+    final class ErrorText: @unchecked Sendable { var text = "" }
+
+    static func captureData(_ bin: String, _ args: [String], stdin: Data? = nil, timeout: TimeInterval = 25,
+                            environment env: [String: String]? = nil, errors: ErrorText? = nil) async -> Data? {
         await withCheckedContinuation { c in
             DispatchQueue.global().async {
                 guard let child = try? ChildProcessFactory.spawn(SpawnOptions(executable: bin, arguments: args,
-                                                                               environment: environment, stdin: stdin)) else {
+                                                                               environment: env ?? environment, stdin: stdin,
+                                                                               captureStderr: errors != nil)) else {
                     c.resume(returning: nil); return
                 }
                 let killer = DispatchWorkItem { child.terminate() }
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
+                // Drain stderr on its own thread so a full pipe can't stall the child.
+                let stderrDone = DispatchGroup()
+                if let errors {
+                    stderrDone.enter()
+                    Thread {
+                        var bytes = Data()
+                        while true {
+                            let chunk = child.readStderr()
+                            if chunk.isEmpty { break }
+                            bytes.append(chunk)
+                        }
+                        errors.text = String(decoding: bytes, as: UTF8.self)
+                        stderrDone.leave()
+                    }.start()
+                }
                 var data = Data()
                 while true {
                     let chunk = child.readStdout()
                     if chunk.isEmpty { break }
                     data.append(chunk)
                 }
+                stderrDone.wait()
                 let status = child.wait()
                 killer.cancel()
                 c.resume(returning: status == 0 ? data : nil)
@@ -145,7 +184,7 @@ public enum Tools {
             return Meta(title: i.artist.isEmpty ? i.title : "\(i.title) — \(i.artist)", art: art)
         }
         guard let bin = ytdlp,
-              let out = await capture(bin, ["--no-playlist", "--no-warnings", "--skip-download", "--playlist-items", "1",
+              let out = await captureYtDlp(bin, ["--no-playlist", "--no-warnings", "--skip-download", "--playlist-items", "1",
                                             "--print", "%(title)s", "--print", "%(thumbnail)s", url.absoluteString])
         else { return Meta() }
         let lines = out.components(separatedBy: "\n")

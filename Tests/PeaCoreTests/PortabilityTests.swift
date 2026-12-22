@@ -59,6 +59,33 @@ final class YtDlpArgumentTests: XCTestCase {
         XCTAssertEqual(WindowsCommandLine.split(WindowsCommandLine.join(["yt-dlp.exe"] + w)), ["yt-dlp.exe"] + w)
     }
 
+    func testSystemCertificatesAreOptInPerRun() {
+        let env = ["PATH": "/bin"]
+        let off = Certificates.ytdlp(system: false, environment: env, windows: false) { "/ca.pem" }
+        XCTAssertEqual(off.arguments, [])
+        XCTAssertEqual(off.environment, env)
+
+        let on = Certificates.ytdlp(system: true, environment: env, windows: false) { "/ca.pem" }
+        XCTAssertEqual(on.arguments, ["--compat-options", "no-certifi"])
+        XCTAssertEqual(on.environment["SSL_CERT_FILE"], "/ca.pem")
+
+        // The user's own choice of file wins, and Windows reads its certificate store without one.
+        let own = Certificates.ytdlp(system: true, environment: ["SSL_CERT_FILE": "/mine"], windows: false) { "/ca.pem" }
+        XCTAssertEqual(own.environment["SSL_CERT_FILE"], "/mine")
+        let win = Certificates.ytdlp(system: true, environment: env, windows: true) { nil }
+        XCTAssertEqual(win.arguments, ["--compat-options", "no-certifi"])
+        XCTAssertNil(win.environment["SSL_CERT_FILE"])
+
+        // With no file to point at, turning off the built-in roots would leave nothing to trust.
+        XCTAssertEqual(Certificates.ytdlp(system: true, environment: env, windows: false) { nil }.arguments, [])
+    }
+
+    func testRecognisesCertificateFailures() {
+        XCTAssertTrue(Certificates.isFailure("ERROR: x: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"))
+        XCTAssertFalse(Certificates.isFailure("ERROR: x: HTTP Error 403: Forbidden"))
+        XCTAssertFalse(Certificates.isFailure(nil))
+    }
+
     func testPathLines() {
         XCTAssertTrue(YtDlpRun.looksLikePath("C:\\Users\\Jo\\Downloads\\a.mp3"))
         XCTAssertTrue(YtDlpRun.looksLikePath("d:/x/a.mp3"))
