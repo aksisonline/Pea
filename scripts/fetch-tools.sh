@@ -34,6 +34,7 @@ dl "$BASE/SHA2-256SUMS" "$TMP/SUMS"
 want=$(awk -v name="$YT" '$2 == name { print tolower($1) }' "$TMP/SUMS" | head -1)
 got=$(sha256 "$TMP/$YT" | tr '[:upper:]' '[:lower:]')
 [ -n "$want" ] && [ "$got" = "$want" ] || { echo "yt-dlp checksum mismatch (want=${want:-empty}, got=${got:-empty})" >&2; exit 1; }
+YT_SHA="$got"
 mkdir -p "$TMP/yt-dlp-dir"
 case $OS in
   macos)
@@ -117,11 +118,12 @@ case $OS in
       mkdir "$TMP/ffw"
       ZIP_WIN=$(command -v cygpath >/dev/null 2>&1 && cygpath -w "$TMP/ff.zip" || echo "$TMP/ff.zip")
       DST_WIN=$(command -v cygpath >/dev/null 2>&1 && cygpath -w "$TMP/ffw" || echo "$TMP/ffw")
-      if [ -x /c/Windows/System32/tar.exe ]; then
-        /c/Windows/System32/tar.exe -xf "$ZIP_WIN" -C "$DST_WIN"
+      if TAR_BIN=$(win_tar); then
+        "$TAR_BIN" -xf "$ZIP_WIN" -C "$DST_WIN"
       else
+        QZ="${ZIP_WIN//\'/\'\'}"; QD="${DST_WIN//\'/\'\'}"
         powershell.exe -NoProfile -NonInteractive -Command \
-          "Expand-Archive -LiteralPath '$ZIP_WIN' -DestinationPath '$DST_WIN' -Force"
+          "Expand-Archive -LiteralPath '$QZ' -DestinationPath '$QD' -Force"
       fi
       install -m755 "$(find "$TMP/ffw" -name ffmpeg.exe -type f | head -1)" "$OUT/ffmpeg.exe"
     fi ;;
@@ -132,7 +134,7 @@ fi
 rm -rf "$OUT/yt-dlp" "$OUT/yt-dlp.exe"
 mv "$TMP/yt-dlp-dir" "$OUT/yt-dlp"
 printf '%s\n' "$YT_VER" > "$OUT/yt-dlp.version"
-printf '%s\n' "$got" > "$OUT/yt-dlp.sha256"
+printf '%s\n' "$YT_SHA" > "$OUT/yt-dlp.sha256"
 
 {
   echo "yt-dlp: $YT_VER https://github.com/yt-dlp/yt-dlp (Unlicense)"
