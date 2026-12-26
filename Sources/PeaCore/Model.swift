@@ -74,6 +74,7 @@ public final class Model {
             await Tools.refreshYtDlp()
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             await AppUpdater.shared.cleanupStaleUpdates()
+            await Tools.cleanupStaleInfoCache()
             while !Task.isCancelled {
                 await self?.checkForAppUpdate()
                 try? await Task.sleep(nanoseconds: 21_600_000_000_000)   // 6 hours
@@ -285,7 +286,11 @@ public final class Model {
             anim(.snappy) { phase = source.audioOnly ? .quality(url, .audio) : .kind(url) }
             return
         }
-        // Unknown site: a plain file downloads directly; an HTML page goes through yt-dlp.
+        // Unknown site: if yt-dlp already extracted metadata, skip the direct-file HEAD probe.
+        if metaCache[url]?.title != nil {
+            anim(.snappy) { phase = .kind(url) }
+            return
+        }
         let gen = generation
         anim(.snappy) { phase = .working }
         work = Task {
@@ -447,6 +452,9 @@ public final class Model {
             name = name.replacingOccurrences(of: "%", with: "%%")        // yt-dlp output template escape
             job.target = "ytsearch1:\(info.artist) \(info.title) audio"
             job.output = name + ".%(ext)s"
+        } else {
+            job.infoJSON = await Tools.cachedInfoJSON(for: url)
+            guard gen == generation, !Task.isCancelled else { return }
         }
         var firstError: String?
         var refreshedYtDlp = false
@@ -461,6 +469,13 @@ public final class Model {
             }
             if out.isCertificateFailure {
                 fail(out.error); return
+            }
+            if job.infoJSON != nil {
+                await Tools.invalidateInfo(for: url)
+                guard gen == generation, !Task.isCancelled else { return }
+                job.infoJSON = nil
+                progress = nil
+                continue
             }
             firstError = firstError ?? out.error
             if !refreshedYtDlp && job.attempt == 0 {

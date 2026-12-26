@@ -96,6 +96,54 @@ final class YtDlpArgumentTests: XCTestCase {
         XCTAssertFalse(Source.of(URL(string: "https://example.com/v")!).isYouTube)
     }
 
+    func testFastFlagsAndCachedInfoJSON() {
+        var cached = job
+        cached.infoJSON = "/tmp/pea-info-abc.json"
+        let a0 = YtDlp.arguments(cached, temp: "/t", downloads: "/d", windows: false)
+        XCTAssertEqual(a0[a0.firstIndex(of: "--concurrent-fragments")! + 1], "8")
+        XCTAssertEqual(a0[a0.firstIndex(of: "--http-chunk-size")! + 1], "10M")
+        XCTAssertEqual(Array(a0.suffix(2)), ["--load-info-json", "/tmp/pea-info-abc.json"])
+        XCTAssertFalse(a0.contains(cached.target))
+
+        var retry = cached
+        retry.attempt = 1
+        let a1 = YtDlp.arguments(retry, temp: "/t", downloads: "/d", windows: false)
+        XCTAssertFalse(a1.contains("--load-info-json"))
+        XCTAssertEqual(a1[a1.firstIndex(of: "--extractor-args")! + 1], "youtube:player_client=web_embedded")
+        XCTAssertEqual(a1.last, retry.target)
+    }
+
+    func testResolveYtDlpPrefersOnedirBuilds() {
+        let updated = URL(fileURLWithPath: "/sup/bin", isDirectory: true)
+        let bundled = ["/app/bin"]
+        let legacy = ["/sup/bin", "/app/bin", "/usr/local/bin"]
+
+        let r1 = Tools.resolveYtDlp(updatedDir: updated, bundledDirs: bundled, extraAndPathDirs: legacy,
+                                    exeName: "yt-dlp_macos", windows: false) {
+            ["/sup/bin/yt-dlp-dir/yt-dlp_macos", "/app/bin/yt-dlp/yt-dlp_macos", "/usr/local/bin/yt-dlp"].contains($0)
+        }
+        XCTAssertEqual(r1, "/sup/bin/yt-dlp-dir/yt-dlp_macos")
+
+        let r2 = Tools.resolveYtDlp(updatedDir: updated, bundledDirs: bundled, extraAndPathDirs: legacy,
+                                    exeName: "yt-dlp_macos", windows: false) {
+            ["/app/bin/yt-dlp/yt-dlp_macos", "/usr/local/bin/yt-dlp"].contains($0)
+        }
+        XCTAssertEqual(r2, "/app/bin/yt-dlp/yt-dlp_macos")
+
+        let r3 = Tools.resolveYtDlp(updatedDir: updated, bundledDirs: bundled, extraAndPathDirs: legacy,
+                                    exeName: "yt-dlp_macos", windows: false) {
+            $0 == "/usr/local/bin/yt-dlp"
+        }
+        XCTAssertEqual(r3, "/usr/local/bin/yt-dlp")
+
+        let rw = Tools.resolveYtDlp(updatedDir: URL(fileURLWithPath: "/C:/sup/bin", isDirectory: true),
+                                    bundledDirs: ["C:\\app\\tools"], extraAndPathDirs: [],
+                                    exeName: "yt-dlp.exe", windows: true) {
+            $0 == "C:\\app\\tools\\yt-dlp\\yt-dlp.exe"
+        }
+        XCTAssertEqual(rw, "C:\\app\\tools\\yt-dlp\\yt-dlp.exe")
+    }
+
     func testPathLines() {
         XCTAssertTrue(YtDlpRun.looksLikePath("C:\\Users\\Jo\\Downloads\\a.mp3"))
         XCTAssertTrue(YtDlpRun.looksLikePath("d:/x/a.mp3"))

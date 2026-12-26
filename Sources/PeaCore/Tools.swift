@@ -56,9 +56,64 @@ public enum Tools {
 
     private static let ytDlpRefresher = YtDlpRefresher()
 
-    public static var ytdlp: String? { find("yt-dlp") }
+    static let ytDlpDirExeName: String = {
+        #if os(macOS)
+        return "yt-dlp_macos"
+        #elseif os(Windows)
+        return "yt-dlp.exe"
+        #else
+        return "yt-dlp_linux"
+        #endif
+    }()
+
+    static func resolveYtDlp(
+        updatedDir: URL,
+        bundledDirs: [String],
+        extraAndPathDirs: [String],
+        exeName: String,
+        windows: Bool,
+        exists: (String) -> Bool
+    ) -> String? {
+        let updatedExe = Platform.nativePath(
+            updatedDir.appendingPathComponent("yt-dlp-dir", isDirectory: true).appendingPathComponent(exeName),
+            windows: windows
+        )
+        if exists(updatedExe) { return updatedExe }
+        for dir in bundledDirs where !dir.isEmpty {
+            let sub = windows ? joinWindows(dir, "yt-dlp") : (dir.hasSuffix("/") ? dir + "yt-dlp" : dir + "/yt-dlp")
+            let path = windows ? joinWindows(sub, exeName) : sub + "/" + exeName
+            if exists(path) { return path }
+        }
+        return resolve("yt-dlp", dirs: extraAndPathDirs, windows: windows, exists: exists)
+    }
+
+    public static var ytdlp: String? {
+        let windows = Platform.isWindows
+        return resolveYtDlp(
+            updatedDir: Platform.updatedToolsDirectory,
+            bundledDirs: Platform.bundledToolDirs,
+            extraAndPathDirs: Platform.extraSearchPaths + pathEntries(ProcessInfo.processInfo.environment),
+            exeName: ytDlpDirExeName,
+            windows: windows,
+            exists: defaultExists(windows: windows)
+        )
+    }
     public static var ffmpeg: String? { find("ffmpeg") }
     public static var toolsInstalled: Bool { ytdlp != nil && ffmpeg != nil }
+
+    static func cachedInfoJSON(for url: URL) async -> String? {
+        await infoCache.existingOrInFlight(url)
+    }
+
+    static func invalidateInfo(for url: URL) async {
+        await infoCache.invalidate(url)
+    }
+
+    static func cleanupStaleInfoCache() async {
+        await infoCache.cleanupStaleFiles()
+    }
+
+    private static let infoCache = InfoCache()
 
     /// GUI apps get a bare PATH; add the usual tool locations so yt-dlp can find ffmpeg and deno.
     /// On Windows also force UTF-8 for Python's piped stdout/stderr (otherwise the ANSI code page mangles titles).
@@ -164,13 +219,9 @@ public enum Tools {
             let art = await i.image.asyncFlatMap { await image($0) }
             return Meta(title: i.artist.isEmpty ? i.title : "\(i.title) — \(i.artist)", art: art)
         }
-        guard let bin = ytdlp,
-              let out = await captureYtDlp(bin, ["--no-playlist", "--no-warnings", "--skip-download", "--playlist-items", "1",
-                                            "--print", "%(title)s", "--print", "%(thumbnail)s", url.absoluteString])
-        else { return Meta() }
-        let lines = out.components(separatedBy: "\n")
-        let art = await URL(string: lines.count > 1 ? lines[1] : "").asyncFlatMap { await image($0) }
-        return Meta(title: lines.first, art: art)
+        guard let info = await infoCache.fetch(url) else { return Meta() }
+        let art = await info.thumbnail.asyncFlatMap { await image($0) }
+        return Meta(title: info.title, art: art)
     }
 
     /// Spotify can't be downloaded directly; read the track's title + artist from its public page.
@@ -272,17 +323,155 @@ extension Optional {
     }
 }
 
+/// Caches `yt-dlp -j` extractions briefly so clicking Download right after metadata lookup skips re-extraction.
+actor InfoCache {
+    struct CachedInfo: Sendable {
+        let title: String?
+        let thumbnail: URL?
+        let jsonPath: String?
+    }
+
+    private struct Entry: Sendable {
+        let info: CachedInfo
+        let createdAt: Date
+    }
+
+    static let ttl: TimeInterval = 600
+    static let maxEntries = 16
+
+    private let runExtract: @Sendable (URL) async -> String?
+    private let tempDir: URL
+    private let now: @Sendable () -> Date
+
+    private var entries: [URL: Entry] = [:]
+    private var inFlight: [URL: Task<Entry?, Never>] = [:]
+
+    init(
+        runExtract: @escaping @Sendable (URL) async -> String? = { url in
+            guard let bin = Tools.ytdlp else { return nil }
+            return await Tools.captureYtDlp(
+                bin,
+                ["--no-playlist", "--no-warnings", "--skip-download", "--playlist-items", "1", "-j", url.absoluteString],
+                timeout: 30
+            )
+        },
+        tempDir: URL = FileManager.default.temporaryDirectory,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.runExtract = runExtract
+        self.tempDir = tempDir
+        self.now = now
+    }
+
+    func fetch(_ url: URL) async -> CachedInfo? {
+        pruneExpired()
+        if let entry = entries[url], entry.info.jsonPath.map({ FileManager.default.fileExists(atPath: $0) }) ?? true {
+            return entry.info
+        }
+        if let existing = inFlight[url] {
+            return await existing.value?.info
+        }
+        let task = Task { await self.performFetch(url) }
+        inFlight[url] = task
+        return await task.value?.info
+    }
+
+    func existingOrInFlight(_ url: URL) async -> String? {
+        pruneExpired()
+        if let entry = entries[url], let p = entry.info.jsonPath, FileManager.default.fileExists(atPath: p) {
+            return p
+        }
+        if let existing = inFlight[url] {
+            guard let p = await existing.value?.info.jsonPath, FileManager.default.fileExists(atPath: p) else { return nil }
+            return p
+        }
+        return nil
+    }
+
+    func invalidate(_ url: URL) {
+        if let removed = entries.removeValue(forKey: url), let p = removed.info.jsonPath {
+            try? FileManager.default.removeItem(atPath: p)
+        }
+    }
+
+    func cleanupStaleFiles() {
+        let fm = FileManager.default
+        let active = Set(entries.values.compactMap(\.info.jsonPath))
+        guard let names = try? fm.contentsOfDirectory(atPath: tempDir.path) else { return }
+        for name in names where name.hasPrefix("pea-info-") && name.hasSuffix(".json") {
+            let fileURL = tempDir.appendingPathComponent(name)
+            if active.contains(fileURL.path) { continue }
+            try? fm.removeItem(at: fileURL)
+        }
+    }
+
+    private func performFetch(_ url: URL) async -> Entry? {
+        defer { inFlight[url] = nil }
+        guard let raw = await runExtract(url) else { return nil }
+        guard let firstLine = raw.split(whereSeparator: \.isNewline).first.map(String.init),
+              !firstLine.isEmpty,
+              let data = firstLine.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+
+        let title = obj["title"] as? String
+        let thumbnail = (obj["thumbnail"] as? String).flatMap { URL(string: $0) }
+        let playable = obj["formats"] != nil || obj["url"] != nil || obj["requested_formats"] != nil
+        var jsonPath: String?
+        if playable {
+            let outURL = tempDir.appendingPathComponent("pea-info-\(UUID().uuidString.prefix(12)).json")
+            if (try? data.write(to: outURL, options: .atomic)) != nil {
+                jsonPath = outURL.path
+            }
+        }
+        let entry = Entry(info: CachedInfo(title: title, thumbnail: thumbnail, jsonPath: jsonPath), createdAt: now())
+        if jsonPath != nil {
+            if let old = entries.removeValue(forKey: url), let p = old.info.jsonPath {
+                try? FileManager.default.removeItem(atPath: p)
+            }
+            entries[url] = entry
+            evictIfNeeded()
+        }
+        return entry
+    }
+
+    private func pruneExpired() {
+        let cutoff = now().addingTimeInterval(-Self.ttl)
+        for (url, entry) in entries where entry.createdAt <= cutoff {
+            entries.removeValue(forKey: url)
+            if let p = entry.info.jsonPath { try? FileManager.default.removeItem(atPath: p) }
+        }
+    }
+
+    private func evictIfNeeded() {
+        while entries.count > Self.maxEntries {
+            guard let oldest = entries.min(by: { $0.value.createdAt < $1.value.createdAt }) else { break }
+            entries.removeValue(forKey: oldest.key)
+            if let p = oldest.value.info.jsonPath { try? FileManager.default.removeItem(atPath: p) }
+        }
+    }
+}
+
 /// Serializes yt-dlp self-updates, avoids stamping `.last-update` on failure, and enforces forced-retry cooldowns.
 actor YtDlpRefresher {
+    struct BundledDir: Sendable {
+        let dir: String
+        let exe: String
+        let versionFile: String?
+    }
+
     static let dailyInterval: TimeInterval = 86_400
     static let forcedCooldown: TimeInterval = 600
 
     private let bundledPath: @Sendable () -> String?
+    private let bundledDir: @Sendable () -> BundledDir?
     private let dirURL: @Sendable () -> URL
     private let copyName: String
+    private let dirExeName: String
     private let runVersion: @Sendable (String) async -> String?
     private let runUpdate: @Sendable (String) async -> String?
     private let copyFile: @Sendable (String, String) -> Bool
+    private let copyDirectory: @Sendable (String, URL) -> Bool
     private let fileExists: @Sendable (String) -> Bool
     private let now: @Sendable () -> Date
 
@@ -295,8 +484,23 @@ actor YtDlpRefresher {
             return Tools.resolve("yt-dlp", dirs: Platform.bundledToolDirs, windows: windows,
                                  exists: Tools.defaultExists(windows: windows))
         },
+        bundledDir: @escaping @Sendable () -> BundledDir? = {
+            let windows = Platform.isWindows
+            let exists = Tools.defaultExists(windows: windows)
+            let exeName = Tools.ytDlpDirExeName
+            for base in Platform.bundledToolDirs where !base.isEmpty {
+                let dir = Platform.join(base, "yt-dlp")
+                let exe = Platform.join(dir, exeName)
+                if exists(exe) {
+                    let vf = Platform.join(base, "yt-dlp.version")
+                    return BundledDir(dir: dir, exe: exe, versionFile: FileManager.default.fileExists(atPath: vf) ? vf : nil)
+                }
+            }
+            return nil
+        },
         dirURL: @escaping @Sendable () -> URL = { Platform.updatedToolsDirectory },
         copyName: String = Platform.isWindows ? "yt-dlp.exe" : "yt-dlp",
+        dirExeName: String = Tools.ytDlpDirExeName,
         runVersion: @escaping @Sendable (String) async -> String? = { await Tools.capture($0, ["--version"], timeout: 30) },
         runUpdate: @escaping @Sendable (String) async -> String? = { await Tools.captureYtDlp($0, ["-U", "--no-warnings"], timeout: 120) },
         copyFile: @escaping @Sendable (String, String) -> Bool = { src, dst in
@@ -304,15 +508,51 @@ actor YtDlpRefresher {
             try? fm.removeItem(atPath: dst)
             return (try? fm.copyItem(atPath: src, toPath: dst)) != nil
         },
+        copyDirectory: @escaping @Sendable (String, URL) -> Bool = { src, dst in
+            let fm = FileManager.default
+            let parent = dst.deletingLastPathComponent()
+            let suffix = UUID().uuidString.prefix(8)
+            let tmp = parent.appendingPathComponent("yt-dlp-dir.tmp-\(suffix)", isDirectory: true)
+            let backup = parent.appendingPathComponent("yt-dlp-dir.old-\(suffix)", isDirectory: true)
+            try? fm.removeItem(at: tmp)
+            do {
+                try fm.copyItem(at: URL(fileURLWithPath: src, isDirectory: true), to: tmp)
+            } catch {
+                try? fm.removeItem(at: tmp)
+                return false
+            }
+            var hadOld = false
+            if fm.fileExists(atPath: dst.path) {
+                do {
+                    try fm.moveItem(at: dst, to: backup)
+                    hadOld = true
+                } catch {
+                    try? fm.removeItem(at: tmp)
+                    return false
+                }
+            }
+            do {
+                try fm.moveItem(at: tmp, to: dst)
+                if hadOld { try? fm.removeItem(at: backup) }
+                return true
+            } catch {
+                try? fm.removeItem(at: tmp)
+                if hadOld { try? fm.moveItem(at: backup, to: dst) }
+                return false
+            }
+        },
         fileExists: @escaping @Sendable (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.bundledPath = bundledPath
+        self.bundledDir = bundledDir
         self.dirURL = dirURL
         self.copyName = copyName
+        self.dirExeName = dirExeName
         self.runVersion = runVersion
         self.runUpdate = runUpdate
         self.copyFile = copyFile
+        self.copyDirectory = copyDirectory
         self.fileExists = fileExists
         self.now = now
     }
@@ -331,22 +571,52 @@ actor YtDlpRefresher {
     private func perform(force: Bool) async -> Bool {
         defer { inFlight = nil }
         let fm = FileManager.default
-        guard let bundled = bundledPath() else { return false }
         let dir = dirURL()
-        let copy = Platform.nativePath(dir.appendingPathComponent(copyName))
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let shipped = await runVersion(bundled) ?? ""
-        let initial = fileExists(copy) ? (await runVersion(copy) ?? "") : ""
-        var current = initial
+        let copy: String
+        let initial: String
         var upgradedFromBundle = false
-        if current.isEmpty || (!shipped.isEmpty && AppVersion.isNewer(shipped, than: current)) {
-            if copyFile(bundled, copy) {
-                current = shipped.isEmpty ? (await runVersion(copy) ?? "") : shipped
-                upgradedFromBundle = !current.isEmpty && (initial.isEmpty || AppVersion.isNewer(current, than: initial))
+
+        if let bdir = bundledDir() {
+            let targetDir = dir.appendingPathComponent("yt-dlp-dir", isDirectory: true)
+            copy = Platform.nativePath(targetDir.appendingPathComponent(dirExeName))
+            let versionFromFile = bdir.versionFile.flatMap {
+                try? String(contentsOfFile: $0, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
             }
+            let shipped: String
+            if let vf = versionFromFile, !vf.isEmpty {
+                shipped = vf
+            } else {
+                shipped = await runVersion(bdir.exe) ?? ""
+            }
+            let hadCopy = fileExists(copy)
+            initial = hadCopy ? (await runVersion(copy) ?? "") : ""
+            if !hadCopy || initial.isEmpty || (!shipped.isEmpty && AppVersion.isNewer(shipped, than: initial)) {
+                if copyDirectory(bdir.dir, targetDir) {
+                    // Warm once after copying so macOS XProtect/dyld cache is hot before the first user download.
+                    let warmed = await runVersion(copy) ?? shipped
+                    upgradedFromBundle = !warmed.isEmpty && (initial.isEmpty || AppVersion.isNewer(warmed, than: initial))
+                    Self.removeLegacySingleFile(in: dir)
+                }
+            } else {
+                Self.removeLegacySingleFile(in: dir)
+            }
+            guard fileExists(copy) else { return false }
+        } else {
+            guard let bundled = bundledPath() else { return false }
+            copy = Platform.nativePath(dir.appendingPathComponent(copyName))
+            let shipped = await runVersion(bundled) ?? ""
+            initial = fileExists(copy) ? (await runVersion(copy) ?? "") : ""
+            var current = initial
+            if current.isEmpty || (!shipped.isEmpty && AppVersion.isNewer(shipped, than: current)) {
+                if copyFile(bundled, copy) {
+                    current = shipped.isEmpty ? (await runVersion(copy) ?? "") : shipped
+                    upgradedFromBundle = !current.isEmpty && (initial.isEmpty || AppVersion.isNewer(current, than: initial))
+                }
+            }
+            guard fileExists(copy) else { return false }
         }
-        guard fileExists(copy) else { return false }
 
         let stamp = dir.appendingPathComponent(".last-update").path
         let currentTime = now()
@@ -371,6 +641,17 @@ actor YtDlpRefresher {
             return true
         }
         return upgradedFromBundle
+    }
+
+    private static func removeLegacySingleFile(in dir: URL) {
+        let fm = FileManager.default
+        for name in ["yt-dlp", "yt-dlp.exe"] {
+            let p = dir.appendingPathComponent(name).path
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: p, isDirectory: &isDir), !isDir.boolValue {
+                try? fm.removeItem(atPath: p)
+            }
+        }
     }
 }
 

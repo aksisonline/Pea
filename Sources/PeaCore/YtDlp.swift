@@ -10,11 +10,14 @@ public struct Job: Sendable {
     public var attempt = 0
     /// Download whatever the page holds, untouched (image, GIF or video): no format selection or conversion.
     public var original = false
+    /// Cached `yt-dlp -j` info JSON path to avoid repeating extraction on attempt 0.
+    public var infoJSON: String? = nil
 
     public init(target: String, output: String, kind: Kind, quality: Quality, format: AudioFormat,
-                attempt: Int = 0, original: Bool = false) {
+                attempt: Int = 0, original: Bool = false, infoJSON: String? = nil) {
         self.target = target; self.output = output; self.kind = kind
-        self.quality = quality; self.format = format; self.attempt = attempt; self.original = original
+        self.quality = quality; self.format = format; self.attempt = attempt
+        self.original = original; self.infoJSON = infoJSON
     }
 }
 
@@ -40,6 +43,7 @@ public enum YtDlp {
         var a = [
             "--no-playlist", "--no-warnings", "--quiet", "--progress", "--newline", "--no-simulate",
             "--embed-metadata",
+            "--concurrent-fragments", "8", "--http-chunk-size", "10M",
             "--progress-template",
             "download:PROG %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s",
             "--print", "after_move:filepath",
@@ -56,7 +60,8 @@ public enum YtDlp {
             a += ["--extractor-args", "youtube:player_client=\(c)"]
         }
         if job.original {
-            a.append(job.target)
+            if let info = job.infoJSON, job.attempt == 0 { a += ["--load-info-json", info] }
+            else { a.append(job.target) }
             return a
         }
         switch job.kind {
@@ -76,7 +81,8 @@ public enum YtDlp {
             a += ["--embed-thumbnail", "--convert-thumbnails", "png",
                   "--ppa", "ThumbnailsConvertor+ffmpeg_o:-vf crop=\"'min(iw,ih)':'min(iw,ih)'\""]
         }
-        a.append(job.target)
+        if let info = job.infoJSON, job.attempt == 0 { a += ["--load-info-json", info] }
+        else { a.append(job.target) }
         return a
     }
 }

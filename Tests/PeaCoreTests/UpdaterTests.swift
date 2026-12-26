@@ -141,6 +141,7 @@ final class YtDlpRefresherTests: XCTestCase {
         let state = CounterBox()
         let refresher = YtDlpRefresher(
             bundledPath: { "/bundled/yt-dlp" },
+            bundledDir: { nil },
             dirURL: { dir },
             copyName: "yt-dlp",
             runVersion: { _ in state.readVersion() },
@@ -205,6 +206,7 @@ final class YtDlpRefresherTests: XCTestCase {
         state.setUpdate(result: "ok", next: "2026.12.12")
         let refresher = YtDlpRefresher(
             bundledPath: { "/bundled/yt-dlp" },
+            bundledDir: { nil },
             dirURL: { dir },
             copyName: "yt-dlp",
             runVersion: { _ in
@@ -224,5 +226,130 @@ final class YtDlpRefresherTests: XCTestCase {
         XCTAssertFalse(r1)
         XCTAssertTrue(r2)
         XCTAssertEqual(state.calls(), 1)
+    }
+
+    func testOnedirRefreshUsesVersionFileWarmsAndRemovesLegacySingleFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pea-onedir-ref-" + UUID().uuidString.prefix(8))
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let bundled = root.appendingPathComponent("bundled/yt-dlp", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundled, withIntermediateDirectories: true)
+        try Data("exe".utf8).write(to: bundled.appendingPathComponent("yt-dlp_macos"))
+        let verFile = root.appendingPathComponent("bundled/yt-dlp.version")
+        try Data("2026.12.12\n".utf8).write(to: verFile)
+
+        let updatedDir = root.appendingPathComponent("updated", isDirectory: true)
+        try FileManager.default.createDirectory(at: updatedDir, withIntermediateDirectories: true)
+        let legacyFile = updatedDir.appendingPathComponent("yt-dlp")
+        try Data("old-single".utf8).write(to: legacyFile)
+
+        final class Calls: @unchecked Sendable {
+            private let lock = NSLock()
+            var versionArgs: [String] = []
+            var updates = 0
+            func recordVersion(_ p: String) { lock.withLock { versionArgs.append(p) } }
+            func recordUpdate() { lock.withLock { updates += 1 } }
+            func snapshot() -> ([String], Int) { lock.withLock { (versionArgs, updates) } }
+        }
+        let calls = Calls()
+        let stamp = updatedDir.appendingPathComponent(".last-update")
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        FileManager.default.createFile(atPath: stamp.path, contents: Data())
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: stamp.path)
+
+        let refresher = YtDlpRefresher(
+            bundledPath: { nil },
+            bundledDir: {
+                YtDlpRefresher.BundledDir(dir: bundled.path, exe: bundled.appendingPathComponent("yt-dlp_macos").path, versionFile: verFile.path)
+            },
+            dirURL: { updatedDir },
+            dirExeName: "yt-dlp_macos",
+            runVersion: { p in calls.recordVersion(p); return "2026.12.12" },
+            runUpdate: { _ in calls.recordUpdate(); return "up to date" },
+            fileExists: { FileManager.default.fileExists(atPath: $0) },
+            now: { now }
+        )
+
+        let upgraded = await refresher.refresh(force: false)
+        XCTAssertTrue(upgraded)
+        let targetExe = updatedDir.appendingPathComponent("yt-dlp-dir/yt-dlp_macos").path
+        XCTAssertTrue(FileManager.default.fileExists(atPath: targetExe))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFile.path))
+        let (ver1, upd1) = calls.snapshot()
+        XCTAssertEqual(ver1, [targetExe])   // read bundled version from file, warmed target copy once
+        XCTAssertEqual(upd1, 0)
+
+        let second = await refresher.refresh(force: false)
+        XCTAssertFalse(second)
+        let (ver2, upd2) = calls.snapshot()
+        XCTAssertEqual(ver2, [targetExe, targetExe])
+        XCTAssertEqual(upd2, 0)
+    }
+}
+
+final class InfoCacheTests: XCTestCase {
+    func testCacheCoalescesExpiresAndInvalidates() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pea-info-test-" + UUID().uuidString.prefix(8))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        final class Mock: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            var clock = Date(timeIntervalSince1970: 1_800_000_000)
+            func bump() -> Int { lock.withLock { count += 1; return count } }
+            func readClock() -> Date { lock.withLock { clock } }
+            func advance(_ s: TimeInterval) { lock.withLock { clock = clock.addingTimeInterval(s) } }
+        }
+        let mock = Mock()
+        let url = URL(string: "https://www.youtube.com/watch?v=abc123")!
+        let stale = dir.appendingPathComponent("pea-info-stale.json")
+        try Data("{}".utf8).write(to: stale)
+
+        let cache = InfoCache(
+            runExtract: { _ in
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                let n = mock.bump()
+                return #"{"title":"Track \#(n)","thumbnail":"https://img.test/t.jpg","formats":[{"format_id":"251"}]}"#
+            },
+            tempDir: dir,
+            now: { mock.readClock() }
+        )
+
+        await cache.cleanupStaleFiles()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+
+        // Concurrent fetch + existingOrInFlight coalesce onto one extraction.
+        async let fetched = cache.fetch(url)
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        async let jsonWhileRunning = cache.existingOrInFlight(url)
+        let (info, path) = await (fetched, jsonWhileRunning)
+        XCTAssertEqual(info?.title, "Track 1")
+        XCTAssertEqual(info?.thumbnail?.absoluteString, "https://img.test/t.jpg")
+        XCTAssertNotNil(path)
+        XCTAssertEqual(info?.jsonPath, path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path!))
+        XCTAssertEqual(mock.count, 1)
+
+        // Second call within TTL hits cache without re-running.
+        let cachedPath = await cache.existingOrInFlight(url)
+        XCTAssertEqual(cachedPath, path)
+        XCTAssertEqual(mock.count, 1)
+
+        // Invalidate deletes the temp file.
+        await cache.invalidate(url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path!))
+        let afterInvalidate = await cache.existingOrInFlight(url)
+        XCTAssertNil(afterInvalidate)
+
+        // Fresh fetch expires after TTL.
+        let info2 = await cache.fetch(url)
+        XCTAssertEqual(info2?.title, "Track 2")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: info2!.jsonPath!))
+        mock.advance(InfoCache.ttl + 1)
+        let expired = await cache.existingOrInFlight(url)
+        XCTAssertNil(expired)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: info2!.jsonPath!))
     }
 }
