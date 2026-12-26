@@ -19,6 +19,7 @@ public final class PeaUIApp {
     let scene = Scene()
     var window: Ptr?
     var area: Ptr?
+    var contextMenu: Ptr?
     var loop: OpaquePointer?
 
     init(model: Model, services: PlatformServices) {
@@ -43,12 +44,27 @@ public final class PeaUIApp {
         guard let w = window else { return }
         gtk_window_present(cast(w, GtkWindow.self))
     }
-    public func hideWindow() { if let w = window { gtk_widget_set_visible(cast(w, GtkWidget.self), 0) } }
+    public func hideWindow() {
+        dismissContextMenu()
+        if let w = window { gtk_widget_set_visible(cast(w, GtkWidget.self), 0) }
+    }
     /// Tray click: show (and jump into the choices if a fresh link is waiting) or hide.
     public func toggleWindow() {
         if windowVisible { hideWindow() } else { model.popoverOpened(); showWindow() }
     }
-    public func quit() { if let l = loop { g_main_loop_quit(l) } }
+    public func quit() {
+        dismissContextMenu()
+        if let l = loop { g_main_loop_quit(l) }
+    }
+
+    public func toggleTrayMode() { setTrayMode(!trayMode) }
+
+    func dismissContextMenu() {
+        if let m = contextMenu {
+            contextMenu = nil
+            gtk_widget_unparent(cast(m, GtkWidget.self))
+        }
+    }
 
     func setTrayMode(_ on: Bool) {
         guard on == false || trayAvailable else { return }

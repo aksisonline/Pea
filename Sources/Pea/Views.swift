@@ -4,21 +4,10 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var model: Model
-    @Environment(\.openWindow) private var openWindow
+    @AppStorage("menuBarMode") private var menuBarMode = false
 
     private func toggleMode() {
-        if Settings.menuBarMode {
-            Settings.menuBarMode = false
-            NSApp.setActivationPolicy(.regular)
-            openWindow(id: "main")
-            NSApp.activate(ignoringOtherApps: true)
-        } else {
-            Settings.menuBarMode = true
-            NSApp.windows
-                .filter { !($0 is NSPanel) && $0.styleMask.contains(.titled) }
-                .forEach { $0.close() }
-            NSApp.setActivationPolicy(.accessory)
-        }
+        AppDelegate.shared?.toggleMode()
     }
 
     var body: some View {
@@ -46,8 +35,14 @@ struct ContentView: View {
         }
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { n in
-            if Settings.menuBarMode, n.object is NSPanel { model.popoverOpened() }
+        .contextMenu {
+            Button("Paste Link") { model.paste() }
+            Button(menuBarMode ? "Switch to Window" : "Move to Menu Bar") { toggleMode() }
+            Divider()
+            if let ver = AppVersion.current {
+                Text("Pea \(ver)")
+            }
+            Button("Quit Pea") { NSApp.terminate(nil) }
         }
         .onDrop(of: [.url, .plainText], isTargeted: nil) { providers in
             guard let p = providers.first else { return false }

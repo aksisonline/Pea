@@ -21,7 +21,31 @@ import PeaUI
 @MainActor
 func launchSharedUI(services: PlatformServices) {
     PlatformHooks.fileDragOut = { WindowsDrag.dragOut($0) }
-    runPea(services: services)
+    var tray: WindowsTray?
+    runPea(services: services) { app in
+        let t = WindowsTray()
+        if t.install() {
+            tray = t
+            app.trayAvailable = true
+            t.onToggle = { app.toggleWindow() }
+            t.onSecondaryClick = {
+                t.showContextMenu(
+                    windowVisible: app.windowVisible,
+                    trayMode: app.trayMode,
+                    version: AppVersion.current,
+                    onToggleWindow: { app.toggleWindow() },
+                    onPaste: { app.model.paste() },
+                    onToggleTrayMode: { app.toggleTrayMode() },
+                    onQuit: { app.quit() }
+                )
+            }
+            app.observe {
+                t.isLit = app.isArmed
+                t.toolTip = app.isArmed ? "Link ready — click to download" : "Pea"
+            }
+        }
+    }
+    tray?.remove()
 }
 #else
 @MainActor

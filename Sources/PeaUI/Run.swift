@@ -77,7 +77,15 @@ extension PeaUIApp {
 
         // Dark, flat, borderless.
         let css = gtk_css_provider_new()!
-        gtk_css_provider_load_from_data(css, "window.pea { background: #282928; border-radius: 0; } tooltip { }", -1)
+        let cssText = """
+        window.pea { background: #282928; border-radius: 0; }
+        tooltip { }
+        popover.pea-menu > contents { background: #2e302e; border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; padding: 4px; }
+        popover.pea-menu button { color: #f0f0f0; padding: 5px 10px; border-radius: 5px; font-size: 12px; min-height: 0; }
+        popover.pea-menu button:hover { background: rgba(255,255,255,0.12); }
+        popover.pea-menu label.pea-ver { color: rgba(255,255,255,0.45); padding: 4px 10px 2px 10px; font-size: 11px; }
+        """
+        gtk_css_provider_load_from_data(css, cssText, -1)
         gtk_style_context_add_provider_for_display(gdk_display_get_default(), op(Ptr(css)),
                                                    UInt32(GTK_STYLE_PROVIDER_PRIORITY_APPLICATION))
 
@@ -164,6 +172,38 @@ extension PeaUIApp {
         } as VPress)
         gtk_widget_add_controller(area, op(click))
 
+        let rclick = gtk_gesture_click_new()!
+        gtk_gesture_single_set_button(op(rclick), 3)
+        let clipboard = services.clipboard as? GTKClipboard
+        connect(rclick, "pressed", thunk: thunkPress, handler: { [unowned self] _, x, y, _ in
+            self.dismissContextMenu()
+            let box = pea_menu_box()!
+            let pop = pea_popover_new(area, box)!
+            self.contextMenu = Ptr(pop)
+
+            func addItem(_ title: String, _ action: @escaping () -> Void) {
+                let btn = pea_menu_button(title)!
+                connect(btn, "clicked", thunk: thunk0, handler: {
+                    pea_popover_popdown(pop)
+                    action()
+                } as V0)
+                pea_box_append(box, btn)
+            }
+
+            addItem("Paste Link") {
+                if let clipboard { clipboard.refresh { model.paste() } } else { model.paste() }
+            }
+            if self.trayAvailable {
+                addItem(self.trayMode ? "Switch to Window" : "Move to Tray") { self.toggleTrayMode() }
+            }
+            if let ver = AppVersion.current {
+                pea_box_append(box, pea_menu_label("Pea \(ver)"))
+            }
+            addItem("Quit Pea") { self.quit() }
+            pea_popover_popup_at(pop, Int32(x), Int32(y))
+        } as VPress)
+        gtk_widget_add_controller(area, op(rclick))
+
         connect(area, "query-tooltip", thunk: thunkTip, handler: { x, y, tip in
             guard let t = scene.tooltip(Double(x), Double(y)) else { return false }
             gtk_tooltip_set_text(op(tip), t)
@@ -174,7 +214,6 @@ extension PeaUIApp {
         let keys = gtk_event_controller_key_new()!
         gtk_event_controller_set_propagation_phase(op(keys), GTK_PHASE_CAPTURE)
         let ctrlMask = UInt32(truncatingIfNeeded: GDK_CONTROL_MASK.rawValue)
-        let clipboard = services.clipboard as? GTKClipboard
         connect(keys, "key-pressed", thunk: thunkKey, handler: { key, state in
             if key == 0xff1b { model.reset(); return true }                              // Escape
             if state & ctrlMask != 0 {
