@@ -30,6 +30,23 @@ enum ChildProcessFactory {
         return try FoundationChild(o)
         #endif
     }
+
+    /// Launches a child process that survives after Pea exits (used for self-update helpers).
+    static func spawnDetached(executable: String, arguments: [String],
+                              environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        #if os(Windows)
+        return WinChild.spawnDetached(executable: executable, arguments: arguments, environment: environment)
+        #else
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = arguments
+        p.environment = environment
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        return (try? p.run()) != nil
+        #endif
+    }
 }
 
 /// POSIX implementation on Foundation's Process.

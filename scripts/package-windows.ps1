@@ -37,6 +37,7 @@ Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item $exe $stage
 Copy-Item "assets/Pea.ico","NOTICE.md","LICENSE" $stage -ErrorAction SilentlyContinue
+[System.IO.File]::WriteAllText((Join-Path $stage "VERSION"), "$Version`n")
 
 # yt-dlp and ffmpeg ship next to the exe (in .\tools) so nothing has to be installed.
 $toolsDir = Join-Path $stage "tools"

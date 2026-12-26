@@ -24,6 +24,8 @@ want=$(grep " $YT\$" "$TMP/SUMS" | cut -d' ' -f1)
 [ "$(sha256 "$TMP/$YT")" = "$want" ] || { echo "yt-dlp checksum mismatch" >&2; exit 1; }
 
 # --- ffmpeg: static builds. Pea only needs the ffmpeg binary (yt-dlp falls back to it when ffprobe is absent) ---
+FF_BIN="$OUT/$([ $OS = windows ] && echo ffmpeg.exe || echo ffmpeg)"
+if [ ! -x "$FF_BIN" ] && [ ! -f "$FF_BIN" ] || [ "${PEA_REFRESH_FFMPEG:-0}" = "1" ]; then
 case $OS in
   macos)
     for arch in arm64 amd64; do
@@ -55,6 +57,9 @@ case $OS in
     fi
     unzip -q -j "$TMP/ff.zip" '*/bin/ffmpeg.exe' -d "$OUT" ;;
 esac
+else
+  echo "keeping cached $FF_BIN (set PEA_REFRESH_FFMPEG=1 to redownload)"
+fi
 install -m755 "$TMP/$YT" "$OUT/$([ $OS = windows ] && echo yt-dlp.exe || echo yt-dlp)"
 
 {

@@ -45,6 +45,7 @@ public struct Source: Equatable, Sendable {
     public let audioOnly: Bool
 
     public var isKnown: Bool { icon != "globe" }
+    public var isYouTube: Bool { name == "YouTube" }
     public var isSpotify: Bool { name == "Spotify" }
     public var isPinterest: Bool { icon == "pin" }
 

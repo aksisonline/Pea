@@ -9,7 +9,7 @@ public enum Motion: Sendable { case snappy, gentle, quick }
 public final class Model {
     // MARK: Observable state (read-only to UIs)
 
-    public private(set) var phase: Phase = .idle { didSet { onChange?() } }
+    public private(set) var phase: Phase = .idle { didSet { onChange?(); schedulePendingUpdateIfIdle() } }
     public private(set) var progress: Double? { didSet { onChange?() } }
     /// A fresh, downloadable link on the clipboard: lights the circle up.
     public private(set) var suggestion: Suggestion? { didSet { onChange?() } }
@@ -28,6 +28,10 @@ public final class Model {
     public var onChange: (() -> Void)?
     /// Wraps a state change so the UI can animate it.
     public var animate: (Motion, () -> Void) -> Void = { _, body in body() }
+    /// Reports whether the app window currently has focus (background updates restart sooner when unfocused).
+    public var isAppActive: () -> Bool = { false }
+    /// Called to quit the app cleanly once a detached self-update helper has been launched.
+    public var onRequestTerminate: (() -> Void)?
 
     private func anim(_ motion: Motion, _ body: () -> Void) { animate(motion, body) }
 
@@ -41,6 +45,10 @@ public final class Model {
     private var ytdlp: YtDlpRun?
     private var currentURL: URL?
     private var monitor: Task<Void, Never>?
+    private var maintenance: Task<Void, Never>?
+    private var pendingUpdate: StagedUpdate?
+    private var updateRestartTask: Task<Void, Never>?
+    private var applyingUpdate = false
 
     private var lastToken = Int.min              // clipboard token we last parsed
     private var clipboardLink: URL?
@@ -59,15 +67,55 @@ public final class Model {
         }
     }
 
-    /// Starts watching the clipboard. Call once the UI is up.
+    /// Starts watching the clipboard and background maintenance (yt-dlp & app updates). Call once the UI is up.
     public func start() {
         guard monitor == nil else { return }
-        Task.detached(priority: .utility) { await Tools.refreshYtDlp() }
+        maintenance = Task { [weak self] in
+            await AppUpdater.shared.cleanupStaleUpdates()
+            await Tools.refreshYtDlp()
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            while !Task.isCancelled {
+                await self?.checkForAppUpdate()
+                try? await Task.sleep(nanoseconds: 21_600_000_000_000)   // 6 hours
+                guard !Task.isCancelled else { break }
+                await Tools.refreshYtDlp()
+            }
+        }
         monitor = Task { [weak self] in
             while !Task.isCancelled {
                 self?.refreshClipboard()
                 try? await Task.sleep(nanoseconds: 700_000_000)
             }
+        }
+    }
+
+    private func checkForAppUpdate() async {
+        guard let staged = await AppUpdater.shared.checkAndStage() else { return }
+        pendingUpdate = staged
+        schedulePendingUpdateIfIdle()
+    }
+
+    private func schedulePendingUpdateIfIdle() {
+        updateRestartTask?.cancel()
+        updateRestartTask = nil
+        guard !applyingUpdate, pendingUpdate != nil, onRequestTerminate != nil, case .idle = phase else { return }
+        let delay: UInt64 = isAppActive() ? 6_000_000_000 : 3_000_000_000
+        updateRestartTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.applyPendingUpdateNow()
+        }
+    }
+
+    private func applyPendingUpdateNow() {
+        guard !applyingUpdate, case .idle = phase,
+              let staged = pendingUpdate, let terminate = onRequestTerminate else { return }
+        applyingUpdate = true
+        if AppUpdater.shared.applyAndLaunchHelper(staged) {
+            terminate()
+        } else {
+            applyingUpdate = false
+            pendingUpdate = nil
         }
     }
 
@@ -385,9 +433,11 @@ public final class Model {
 
     /// Video/audio via yt-dlp. Spotify is resolved to a YouTube search first.
     private func downloadMedia(_ url: URL, kind: Kind, quality: Quality, gen: Int, original: Bool = false) async {
+        let source = Source.of(url)
+        let isYouTube = source.isYouTube || source.isSpotify
         var job = Job(target: url.absoluteString, output: "%(title).120B.%(ext)s",
                       kind: kind, quality: quality, format: audioFormat, original: original)
-        if Source.of(url).isSpotify {
+        if source.isSpotify {
             guard let info = await Tools.spotifyInfo(url) else {
                 if gen == generation { fail("Only Spotify tracks are supported") }
                 return
@@ -397,9 +447,9 @@ public final class Model {
             name = name.replacingOccurrences(of: "%", with: "%%")        // yt-dlp output template escape
             job.target = "ytsearch1:\(info.artist) \(info.title) audio"
             job.output = name + ".%(ext)s"
-            job.attempt = 1                                              // the plain client 403s on these
         }
         var firstError: String?
+        var refreshedYtDlp = false
         while gen == generation, !Task.isCancelled {
             let run = YtDlpRun()
             ytdlp = run
@@ -410,8 +460,14 @@ public final class Model {
                 succeed(URL(fileURLWithPath: path)); return
             }
             firstError = firstError ?? out.error
-            // Any failure may be one client's quirk (403, bot check, missing format), so try the next client.
-            if !job.original, job.attempt + 1 < YtDlp.clients.count {
+            if !refreshedYtDlp && job.attempt == 0 && !Certificates.isFailure(out.error) {
+                refreshedYtDlp = true
+                let updated = await Tools.refreshYtDlp(force: true)
+                guard gen == generation, !Task.isCancelled else { return }
+                if updated { progress = nil; continue }
+            }
+            // Any failure may be one YouTube client's quirk (403, bot check, missing format), so try the next client.
+            if isYouTube && !job.original && job.attempt + 1 < YtDlp.clients.count {
                 job.attempt += 1; progress = nil; continue
             }
             fail(firstError ?? out.error); return

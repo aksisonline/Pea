@@ -47,33 +47,14 @@ public enum Tools {
         }.filter { !$0.isEmpty }
     }
 
-    /// Keeps a user-writable copy of the bundled yt-dlp and updates it in place at most once a day: YouTube and
-    /// friends break old versions often. Silent; failures just leave the working copy as it is.
-    public static func refreshYtDlp() async {
-        let windows = Platform.isWindows
-        let name = windows ? "yt-dlp.exe" : "yt-dlp"
-        let fm = FileManager.default
-        guard let bundled = resolve("yt-dlp", dirs: Platform.bundledToolDirs, windows: windows,
-                                    exists: defaultExists(windows: windows)) else { return }
-        let dir = Platform.updatedToolsDirectory
-        let copy = dir.appendingPathComponent(name).path
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        // yt-dlp versions are dates (2026.10.26), so plain string order is version order.
-        let shipped = await capture(bundled, ["--version"], timeout: 30) ?? ""
-        let current = fm.fileExists(atPath: copy) ? (await capture(copy, ["--version"], timeout: 30) ?? "") : ""
-        if current.isEmpty || current < shipped {      // first run, broken copy, or the app shipped a newer one
-            try? fm.removeItem(atPath: copy)
-            try? fm.copyItem(atPath: bundled, toPath: copy)
-        }
-        guard fm.fileExists(atPath: copy) else { return }
-
-        let stamp = dir.appendingPathComponent(".last-update").path
-        if let d = try? fm.attributesOfItem(atPath: stamp)[.modificationDate] as? Date, -d.timeIntervalSinceNow < 86_400 { return }
-        _ = await capture(copy, ["-U", "--no-warnings"], timeout: 120)
-        fm.createFile(atPath: stamp, contents: Data())
-        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: stamp)
+    /// Keeps a user-writable copy of the bundled yt-dlp and updates it in place at most once a day (or on demand
+    /// with `force`, subject to a 10-minute cooldown). Returns `true` iff the installed yt-dlp version advanced.
+    @discardableResult
+    public static func refreshYtDlp(force: Bool = false) async -> Bool {
+        await ytDlpRefresher.refresh(force: force)
     }
+
+    private static let ytDlpRefresher = YtDlpRefresher()
 
     public static var ytdlp: String? { find("yt-dlp") }
     public static var ffmpeg: String? { find("ffmpeg") }
@@ -104,21 +85,60 @@ public enum Tools {
         return s.isEmpty ? nil : s
     }
 
-    static func captureData(_ bin: String, _ args: [String], stdin: Data? = nil, timeout: TimeInterval = 25) async -> Data? {
+    /// `capture` for yt-dlp runs that go online: retries with the other certificates on a certificate failure.
+    static func captureYtDlp(_ bin: String, _ args: [String], timeout: TimeInterval = 25) async -> String? {
+        func attempt(system: Bool) async -> (output: String?, certificateFailure: Bool) {
+            let trust = Certificates.ytdlp(system: system, environment: environment)
+            let errors = ErrorText()
+            let data = await captureData(bin, trust.arguments + args, timeout: timeout,
+                                         environment: trust.environment, errors: errors)
+            let s = data.map { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+            return (s?.isEmpty == false ? s : nil, Certificates.isFailure(errors.text))
+        }
+        let system = Certificates.useSystem
+        let first = await attempt(system: system)
+        guard first.certificateFailure else { return first.output }
+        let second = await attempt(system: !system)
+        if !second.certificateFailure { Certificates.useSystem = !system }
+        return second.output
+    }
+
+    /// A child's stderr, filled by the time `captureData` returns.
+    final class ErrorText: @unchecked Sendable { var text = "" }
+
+    static func captureData(_ bin: String, _ args: [String], stdin: Data? = nil, timeout: TimeInterval = 25,
+                            environment env: [String: String]? = nil, errors: ErrorText? = nil) async -> Data? {
         await withCheckedContinuation { c in
             DispatchQueue.global().async {
                 guard let child = try? ChildProcessFactory.spawn(SpawnOptions(executable: bin, arguments: args,
-                                                                               environment: environment, stdin: stdin)) else {
+                                                                               environment: env ?? environment, stdin: stdin,
+                                                                               captureStderr: errors != nil)) else {
                     c.resume(returning: nil); return
                 }
                 let killer = DispatchWorkItem { child.terminate() }
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
+                // Drain stderr on its own thread so a full pipe can't stall the child.
+                let stderrDone = DispatchGroup()
+                if let errors {
+                    stderrDone.enter()
+                    Thread {
+                        var bytes = Data()
+                        while true {
+                            let chunk = child.readStderr()
+                            if chunk.isEmpty { break }
+                            bytes.append(chunk)
+                        }
+                        errors.text = String(decoding: bytes, as: UTF8.self)
+                        stderrDone.leave()
+                    }.start()
+                }
                 var data = Data()
                 while true {
                     let chunk = child.readStdout()
                     if chunk.isEmpty { break }
                     data.append(chunk)
                 }
+                stderrDone.wait()
                 let status = child.wait()
                 killer.cancel()
                 c.resume(returning: status == 0 ? data : nil)
@@ -145,7 +165,7 @@ public enum Tools {
             return Meta(title: i.artist.isEmpty ? i.title : "\(i.title) — \(i.artist)", art: art)
         }
         guard let bin = ytdlp,
-              let out = await capture(bin, ["--no-playlist", "--no-warnings", "--skip-download", "--playlist-items", "1",
+              let out = await captureYtDlp(bin, ["--no-playlist", "--no-warnings", "--skip-download", "--playlist-items", "1",
                                             "--print", "%(title)s", "--print", "%(thumbnail)s", url.absoluteString])
         else { return Meta() }
         let lines = out.components(separatedBy: "\n")
@@ -249,6 +269,105 @@ extension Optional {
     func asyncFlatMap<T>(_ f: (Wrapped) async -> T?) async -> T? {
         guard let v = self else { return nil }
         return await f(v)
+    }
+}
+
+/// Serializes yt-dlp self-updates, avoids stamping `.last-update` on failure, and enforces forced-retry cooldowns.
+actor YtDlpRefresher {
+    static let dailyInterval: TimeInterval = 86_400
+    static let forcedCooldown: TimeInterval = 600
+
+    private let bundledPath: @Sendable () -> String?
+    private let dirURL: @Sendable () -> URL
+    private let copyName: String
+    private let runVersion: @Sendable (String) async -> String?
+    private let runUpdate: @Sendable (String) async -> String?
+    private let copyFile: @Sendable (String, String) -> Bool
+    private let fileExists: @Sendable (String) -> Bool
+    private let now: @Sendable () -> Date
+
+    private var inFlight: Task<Bool, Never>?
+    private var lastForcedAttempt: Date?
+
+    init(
+        bundledPath: @escaping @Sendable () -> String? = {
+            let windows = Platform.isWindows
+            return Tools.resolve("yt-dlp", dirs: Platform.bundledToolDirs, windows: windows,
+                                 exists: Tools.defaultExists(windows: windows))
+        },
+        dirURL: @escaping @Sendable () -> URL = { Platform.updatedToolsDirectory },
+        copyName: String = Platform.isWindows ? "yt-dlp.exe" : "yt-dlp",
+        runVersion: @escaping @Sendable (String) async -> String? = { await Tools.capture($0, ["--version"], timeout: 30) },
+        runUpdate: @escaping @Sendable (String) async -> String? = { await Tools.captureYtDlp($0, ["-U", "--no-warnings"], timeout: 120) },
+        copyFile: @escaping @Sendable (String, String) -> Bool = { src, dst in
+            let fm = FileManager.default
+            try? fm.removeItem(atPath: dst)
+            return (try? fm.copyItem(atPath: src, toPath: dst)) != nil
+        },
+        fileExists: @escaping @Sendable (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.bundledPath = bundledPath
+        self.dirURL = dirURL
+        self.copyName = copyName
+        self.runVersion = runVersion
+        self.runUpdate = runUpdate
+        self.copyFile = copyFile
+        self.fileExists = fileExists
+        self.now = now
+    }
+
+    func refresh(force: Bool = false) async -> Bool {
+        if let existing = inFlight { return await existing.value }
+        let task = Task { await self.perform(force: force) }
+        inFlight = task
+        let result = await task.value
+        inFlight = nil
+        return result
+    }
+
+    private func perform(force: Bool) async -> Bool {
+        let fm = FileManager.default
+        guard let bundled = bundledPath() else { return false }
+        let dir = dirURL()
+        let copy = dir.appendingPathComponent(copyName).path
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let shipped = await runVersion(bundled) ?? ""
+        let initial = fileExists(copy) ? (await runVersion(copy) ?? "") : ""
+        var current = initial
+        var upgradedFromBundle = false
+        if current.isEmpty || (!shipped.isEmpty && AppVersion.isNewer(shipped, than: current)) {
+            if copyFile(bundled, copy) {
+                current = shipped.isEmpty ? (await runVersion(copy) ?? "") : shipped
+                upgradedFromBundle = !current.isEmpty && (initial.isEmpty || AppVersion.isNewer(current, than: initial))
+            }
+        }
+        guard fileExists(copy) else { return false }
+
+        let stamp = dir.appendingPathComponent(".last-update").path
+        let currentTime = now()
+        if force {
+            if let last = lastForcedAttempt, currentTime.timeIntervalSince(last) < Self.forcedCooldown {
+                return upgradedFromBundle
+            }
+            lastForcedAttempt = currentTime
+        } else if let d = try? fm.attributesOfItem(atPath: stamp)[.modificationDate] as? Date,
+                  currentTime.timeIntervalSince(d) < Self.dailyInterval {
+            return upgradedFromBundle
+        }
+
+        let updated = await runUpdate(copy)
+        guard updated != nil else { return upgradedFromBundle }
+
+        fm.createFile(atPath: stamp, contents: Data())
+        try? fm.setAttributes([.modificationDate: currentTime], ofItemAtPath: stamp)
+
+        let after = await runVersion(copy) ?? ""
+        if !after.isEmpty && (initial.isEmpty || AppVersion.isNewer(after, than: initial)) {
+            return true
+        }
+        return upgradedFromBundle
     }
 }
 

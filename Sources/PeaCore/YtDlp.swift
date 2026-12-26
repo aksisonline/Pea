@@ -29,7 +29,7 @@ public struct YtDlpOutcome: Sendable {
 
 public enum YtDlp {
     /// YouTube clients tried in order; some formats 403 on one but not another.
-    public static let clients: [String?] = [nil, "web_embedded", "tv_simply", "web_music"]
+    public static let clients: [String?] = [nil, "web_embedded"]
 
     /// The argument vector, verbatim (never a shell string). `windows` / `ffmpegLocation` default to the running OS;
     /// tests pass them explicitly. Quoting for CreateProcess happens later, in `WindowsCommandLine`.
@@ -103,6 +103,21 @@ public final class YtDlpRun: @unchecked Sendable {
     }
 
     public func run(_ job: Job, onProgress: @escaping @Sendable (Double) -> Void) async -> YtDlpOutcome {
+        let system = Certificates.useSystem
+        let first = await attempt(job, systemCertificates: system, onProgress: onProgress)
+        guard Certificates.isFailure(first.error), !lock.withLock({ cancelled }) else { return first }
+        // The other set of roots: the computer's on an inspecting network, the built-in ones if that went wrong.
+        var second = await attempt(job, systemCertificates: !system, onProgress: onProgress)
+        if Certificates.isFailure(second.error) {
+            second.error = "This computer doesn’t trust the network’s certificate"
+        } else {
+            Certificates.useSystem = !system
+        }
+        return second
+    }
+
+    private func attempt(_ job: Job, systemCertificates: Bool,
+                         onProgress: @escaping @Sendable (Double) -> Void) async -> YtDlpOutcome {
         guard let bin = Tools.ytdlp else {
             return YtDlpOutcome(status: -1, error: "yt-dlp isn’t installed")
         }
@@ -114,9 +129,10 @@ public final class YtDlpRun: @unchecked Sendable {
         let ffmpegDir = Platform.isWindows ? Tools.ffmpeg.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path } : nil
         let args = YtDlp.arguments(job, temp: Platform.nativePath(URL(fileURLWithPath: temp)),
                                    ffmpegLocation: ffmpegDir.map { Platform.windowsPath(fromURLPath: $0) })
+        let trust = Certificates.ytdlp(system: systemCertificates, environment: Tools.environment)
         guard !lock.withLock({ cancelled }),
-              let proc = try? ChildProcessFactory.spawn(SpawnOptions(executable: bin, arguments: args,
-                                                                      environment: Tools.environment, captureStderr: true))
+              let proc = try? ChildProcessFactory.spawn(SpawnOptions(executable: bin, arguments: trust.arguments + args,
+                                                                      environment: trust.environment, captureStderr: true))
         else { return YtDlpOutcome(status: -1, error: "Couldn’t start yt-dlp") }
         let raced = lock.withLock { () -> Bool in child = proc; return cancelled }
         if raced { proc.terminate() }

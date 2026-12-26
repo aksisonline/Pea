@@ -20,6 +20,8 @@ public func runPea(services: PlatformServices, onReady: (PeaUIApp) -> Void) {
 
     let model = Model(services: services)
     let app = PeaUIApp(model: model, services: services)
+    model.isAppActive = { app.windowVisible }
+    model.onRequestTerminate = { app.quit() }
     let scene = app.scene
     let debug = Debug.name.flatMap { Debug.state($0, model: model) }
 
