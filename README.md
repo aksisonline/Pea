@@ -19,6 +19,10 @@ A tiny all-in-one downloader for macOS, Windows and Linux.
 <a href="https://github.com/aksisonline/Pea/releases/latest/download/Pea-linux-amd64.deb"><img src="https://shieldcn.dev/badge/Download-Linux-22c55e.svg?logo=linux&size=lg" alt="Download for Linux" /></a>
 
 <br />
+
+<sub><b>macOS</b> is the stable release for now. <b>Windows</b> is currently unstable, and both <b>Windows</b> and <b>Linux</b> still need a lot of work — contributions are very welcome!</sub>
+
+<br />
 <br />
 
 <img src="docs/screenshots/link.png" width="200" alt="A copied link lights the circle" />
@@ -87,13 +91,15 @@ Lives in the menu bar or a window, your choice. No accounts, no tracking, no ads
 
 ## Install
 
-| Platform | How |
-| :-- | :-- |
-| 🍎&nbsp;**macOS&nbsp;14+** | Open the `.dmg` and drag Pea to Applications. It isn't notarised, so the first time, right-click → **Open**. |
-| 🪟&nbsp;**Windows&nbsp;10+** | Unzip anywhere and run `PeaWindows.exe`. |
-| 🐧&nbsp;**Linux** | `sudo apt install ./Pea-linux-amd64.deb` |
+| Platform | Status | How |
+| :-- | :-- | :-- |
+| 🍎&nbsp;**macOS&nbsp;14+** | **Stable** | Open the `.dmg` and drag Pea to Applications. It isn't notarised, so the first time, right-click → **Open**. |
+| 🪟&nbsp;**Windows&nbsp;10+** | **Unstable** | Run `Pea-windows-x64-setup.exe` (or unzip the portable build and run `PeaWindows.exe`). Still rough around the edges. |
+| 🐧&nbsp;**Linux** | **Early&nbsp;/&nbsp;WIP** | `sudo apt install ./Pea-linux-amd64.deb` — works, with plenty of desktop polish still to do. |
 
-Pea runs [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and [`ffmpeg`](https://ffmpeg.org); the first-run screen offers to install them for you.
+Only the macOS app is stable right now. The Windows and Linux ports still have tons of improvements to do — issues and pull requests are very welcome.
+
+Pea ships with [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and [`ffmpeg`](https://ffmpeg.org) bundled, so nothing else needs to be installed.
 
 **Build it yourself:** `./bundle.sh` on macOS, or `swift build -c release` anywhere.
 

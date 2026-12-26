@@ -1,7 +1,7 @@
 #!/bin/bash
 # Downloads the standalone helper binaries that ship inside Pea, so nobody has to install anything.
 #   scripts/fetch-tools.sh <macos|linux|windows> <out-dir>
-# Puts yt-dlp[.exe] and ffmpeg[.exe] in <out-dir> plus VERSIONS.txt. Needs curl, unzip, tar (and lipo on macOS).
+# Puts yt-dlp/ (onedir build), yt-dlp.version, yt-dlp.sha256, ffmpeg[.exe], and VERSIONS.txt in <out-dir>. Needs curl, unzip, tar (and lipo on macOS).
 set -euo pipefail
 OS=${1:?usage: fetch-tools.sh <macos|linux|windows> <out-dir>}
 OUT=${2:?usage: fetch-tools.sh <macos|linux|windows> <out-dir>}
@@ -9,19 +9,60 @@ mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 dl() { curl -fsSL --retry 4 --retry-delay 3 -o "$2" "$1"; }
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+win_tar() {
+  local root="${SYSTEMROOT:-C:/Windows}"
+  if command -v cygpath >/dev/null 2>&1; then
+    local p; p="$(cygpath -u "$root")/System32/tar.exe"
+    [ -x "$p" ] && { echo "$p"; return 0; }
+  fi
+  [ -x /c/Windows/System32/tar.exe ] && { echo /c/Windows/System32/tar.exe; return 0; }
+  return 1
+}
 
-# --- yt-dlp: official single-file builds (no Python needed), verified against the release checksums ---
+# --- yt-dlp: official --onedir zip builds (no Python needed; ~40x faster startup than --onefile), pinned & checksum-verified ---
 case $OS in
-  macos)   YT=yt-dlp_macos ;;
-  linux)   YT=yt-dlp_linux ;;
-  windows) YT=yt-dlp.exe ;;
+  macos)   YT=yt-dlp_macos.zip; YT_EXE=yt-dlp_macos ;;
+  linux)   YT=yt-dlp_linux.zip; YT_EXE=yt-dlp_linux ;;
+  windows) YT=yt-dlp_win.zip;   YT_EXE=yt-dlp.exe ;;
   *) echo "unknown OS $OS" >&2; exit 2 ;;
 esac
-BASE=https://github.com/yt-dlp/yt-dlp/releases/latest/download
+YT_VER=$(curl -fsSLI --retry 4 --retry-delay 3 -o /dev/null -w '%{url_effective}' https://github.com/yt-dlp/yt-dlp/releases/latest | sed 's|.*/||')
+[ -n "$YT_VER" ] && [ "$YT_VER" != "latest" ] || { echo "failed to resolve latest yt-dlp version" >&2; exit 1; }
+BASE="https://github.com/yt-dlp/yt-dlp/releases/download/$YT_VER"
 dl "$BASE/$YT" "$TMP/$YT"
 dl "$BASE/SHA2-256SUMS" "$TMP/SUMS"
-want=$(grep " $YT\$" "$TMP/SUMS" | cut -d' ' -f1)
-[ "$(sha256 "$TMP/$YT")" = "$want" ] || { echo "yt-dlp checksum mismatch" >&2; exit 1; }
+want=$(awk -v name="$YT" '$2 == name { print tolower($1) }' "$TMP/SUMS" | head -1)
+got=$(sha256 "$TMP/$YT" | tr '[:upper:]' '[:lower:]')
+[ -n "$want" ] && [ "$got" = "$want" ] || { echo "yt-dlp checksum mismatch (want=${want:-empty}, got=${got:-empty})" >&2; exit 1; }
+YT_SHA="$got"
+mkdir -p "$TMP/yt-dlp-dir"
+case $OS in
+  macos)
+    if [ -x /usr/bin/ditto ]; then
+      /usr/bin/ditto -x -k "$TMP/$YT" "$TMP/yt-dlp-dir"
+    else
+      unzip -q "$TMP/$YT" -d "$TMP/yt-dlp-dir"
+    fi ;;
+  linux)
+    command -v unzip >/dev/null 2>&1 || { echo "unzip is required on Linux to preserve symlinks and permissions" >&2; exit 1; }
+    unzip -q "$TMP/$YT" -d "$TMP/yt-dlp-dir" ;;
+  windows)
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q "$TMP/$YT" -d "$TMP/yt-dlp-dir"
+    else
+      ZIP_WIN=$(command -v cygpath >/dev/null 2>&1 && cygpath -w "$TMP/$YT" || echo "$TMP/$YT")
+      DST_WIN=$(command -v cygpath >/dev/null 2>&1 && cygpath -w "$TMP/yt-dlp-dir" || echo "$TMP/yt-dlp-dir")
+      if TAR_BIN=$(win_tar); then
+        "$TAR_BIN" -xf "$ZIP_WIN" -C "$DST_WIN"
+      else
+        QZ="${ZIP_WIN//\'/\'\'}"; QD="${DST_WIN//\'/\'\'}"
+        powershell.exe -NoProfile -NonInteractive -Command \
+          "Expand-Archive -LiteralPath '$QZ' -DestinationPath '$QD' -Force"
+      fi
+    fi ;;
+esac
+[ -f "$TMP/yt-dlp-dir/$YT_EXE" ] || { echo "missing extracted $YT_EXE" >&2; exit 1; }
+[ "$OS" = windows ] || chmod +x "$TMP/yt-dlp-dir/$YT_EXE"
 
 # --- ffmpeg: static builds. Pea only needs the ffmpeg binary (yt-dlp falls back to it when ffprobe is absent) ---
 FF_BIN="$OUT/$([ $OS = windows ] && echo ffmpeg.exe || echo ffmpeg)"
@@ -77,11 +118,12 @@ case $OS in
       mkdir "$TMP/ffw"
       ZIP_WIN=$(command -v cygpath >/dev/null 2>&1 && cygpath -w "$TMP/ff.zip" || echo "$TMP/ff.zip")
       DST_WIN=$(command -v cygpath >/dev/null 2>&1 && cygpath -w "$TMP/ffw" || echo "$TMP/ffw")
-      if [ -x /c/Windows/System32/tar.exe ]; then
-        /c/Windows/System32/tar.exe -xf "$ZIP_WIN" -C "$DST_WIN"
+      if TAR_BIN=$(win_tar); then
+        "$TAR_BIN" -xf "$ZIP_WIN" -C "$DST_WIN"
       else
+        QZ="${ZIP_WIN//\'/\'\'}"; QD="${DST_WIN//\'/\'\'}"
         powershell.exe -NoProfile -NonInteractive -Command \
-          "Expand-Archive -LiteralPath '$ZIP_WIN' -DestinationPath '$DST_WIN' -Force"
+          "Expand-Archive -LiteralPath '$QZ' -DestinationPath '$QD' -Force"
       fi
       install -m755 "$(find "$TMP/ffw" -name ffmpeg.exe -type f | head -1)" "$OUT/ffmpeg.exe"
     fi ;;
@@ -89,10 +131,13 @@ esac
 else
   echo "keeping cached $FF_BIN (set PEA_REFRESH_FFMPEG=1 to redownload)"
 fi
-install -m755 "$TMP/$YT" "$OUT/$([ $OS = windows ] && echo yt-dlp.exe || echo yt-dlp)"
+rm -rf "$OUT/yt-dlp" "$OUT/yt-dlp.exe"
+mv "$TMP/yt-dlp-dir" "$OUT/yt-dlp"
+printf '%s\n' "$YT_VER" > "$OUT/yt-dlp.version"
+printf '%s\n' "$YT_SHA" > "$OUT/yt-dlp.sha256"
 
 {
-  echo "yt-dlp: $(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/yt-dlp/yt-dlp/releases/latest | sed 's|.*/||') https://github.com/yt-dlp/yt-dlp (Unlicense)"
+  echo "yt-dlp: $YT_VER https://github.com/yt-dlp/yt-dlp (Unlicense)"
   case $OS in
     macos)   echo "ffmpeg: static build from https://ffmpeg.martin-riedl.de (GPL-3.0+); source and build scripts are linked there. Universal (arm64 + x86_64)." ;;
     linux)   echo "${FF_LINUX_NOTE:-ffmpeg: static build from https://johnvansickle.com/ffmpeg (GPL-3.0+); source at https://johnvansickle.com/ffmpeg/release-source/}" ;;

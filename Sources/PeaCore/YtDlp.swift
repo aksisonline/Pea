@@ -10,11 +10,14 @@ public struct Job: Sendable {
     public var attempt = 0
     /// Download whatever the page holds, untouched (image, GIF or video): no format selection or conversion.
     public var original = false
+    /// Cached `yt-dlp -j` info JSON path to avoid repeating extraction on attempt 0.
+    public var infoJSON: String? = nil
 
     public init(target: String, output: String, kind: Kind, quality: Quality, format: AudioFormat,
-                attempt: Int = 0, original: Bool = false) {
+                attempt: Int = 0, original: Bool = false, infoJSON: String? = nil) {
         self.target = target; self.output = output; self.kind = kind
-        self.quality = quality; self.format = format; self.attempt = attempt; self.original = original
+        self.quality = quality; self.format = format; self.attempt = attempt
+        self.original = original; self.infoJSON = infoJSON
     }
 }
 
@@ -32,6 +35,12 @@ public enum YtDlp {
     /// YouTube clients tried in order; some formats 403 on one but not another.
     public static let clients: [String?] = [nil, "web_embedded"]
 
+    static func isYouTubeTarget(_ target: String) -> Bool {
+        if target.hasPrefix("ytsearch") { return true }
+        guard let url = URL(string: target) else { return false }
+        return Source.of(url).isYouTube
+    }
+
     /// The argument vector, verbatim (never a shell string). `windows` / `ffmpegLocation` default to the running OS;
     /// tests pass them explicitly. Quoting for CreateProcess happens later, in `WindowsCommandLine`.
     public static func arguments(_ job: Job, temp: String,
@@ -45,6 +54,9 @@ public enum YtDlp {
             "--print", "after_move:filepath",
             "-P", downloads, "-P", "temp:" + temp, "-o", job.output,
         ]
+        if !job.original && isYouTubeTarget(job.target) {
+            a += ["--concurrent-fragments", "8", "--http-chunk-size", "10M"]
+        }
         if windows {
             // yt-dlp's stdout/stderr go through a pipe, where Python would use the ANSI code page and mangle non-ASCII
             // titles in the printed path and error lines. `--encoding` is what yt-dlp itself uses to encode what it writes.
@@ -56,7 +68,8 @@ public enum YtDlp {
             a += ["--extractor-args", "youtube:player_client=\(c)"]
         }
         if job.original {
-            a.append(job.target)
+            if let info = job.infoJSON, job.attempt == 0 { a += ["--load-info-json", info] }
+            else { a.append(job.target) }
             return a
         }
         switch job.kind {
@@ -76,7 +89,8 @@ public enum YtDlp {
             a += ["--embed-thumbnail", "--convert-thumbnails", "png",
                   "--ppa", "ThumbnailsConvertor+ffmpeg_o:-vf crop=\"'min(iw,ih)':'min(iw,ih)'\""]
         }
-        a.append(job.target)
+        if let info = job.infoJSON, job.attempt == 0 { a += ["--load-info-json", info] }
+        else { a.append(job.target) }
         return a
     }
 }

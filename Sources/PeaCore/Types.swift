@@ -144,7 +144,10 @@ public final class Artwork: Equatable, @unchecked Sendable {
 public struct Meta {
     public var title: String?
     public var art: Artwork?
-    public init(title: String? = nil, art: Artwork? = nil) { self.title = title; self.art = art }
+    public var extractor: String?
+    public init(title: String? = nil, art: Artwork? = nil, extractor: String? = nil) {
+        self.title = title; self.art = art; self.extractor = extractor
+    }
 }
 
 /// A link on the clipboard, with whatever we've learned about it.
