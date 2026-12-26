@@ -10,14 +10,17 @@ import WinSDK
 public final class WindowsTray: TrayIcon {
     public var onToggle: (() -> Void)?
     public var onSecondaryClick: (() -> Void)?
-    public var isLit = false { didSet { if isLit != oldValue { refresh() } } }
-    public var toolTip = "Pea" { didSet { if toolTip != oldValue { refresh() } } }
+    public var isLit = false { didSet { if !suppressRefresh && isLit != oldValue { refresh() } } }
+    public var toolTip = "Pea" { didSet { if !suppressRefresh && toolTip != oldValue { refresh() } } }
 
     private var hwnd: HWND?
     private var installed = false
+    private var suppressRefresh = false
     private var litIcon: HICON?
     private var idleIcon: HICON?
     private var menuActions: [UInt: () -> Void] = [:]
+    private var showingMenu = false
+    private var menuToken: LPARAM = 0
     fileprivate var taskbarCreated: UINT = 0
 
     private static let callbackMessage: UINT = 0x8000 + 1          // WM_APP + 1
@@ -40,7 +43,18 @@ public final class WindowsTray: TrayIcon {
         taskbarCreated = "TaskbarCreated".withCString(encodedAs: UTF16.self) { RegisterWindowMessageW($0) }
         Self.current = self
         installed = notify(Self.nimAdd)
+        if !installed { remove() }
         return installed
+    }
+
+    /// Updates both properties with at most one `Shell_NotifyIconW(NIM_MODIFY)` call.
+    public func update(isLit: Bool, toolTip: String) {
+        guard self.isLit != isLit || self.toolTip != toolTip else { return }
+        suppressRefresh = true
+        self.isLit = isLit
+        self.toolTip = toolTip
+        suppressRefresh = false
+        refresh()
     }
 
     public func showContextMenu(
@@ -52,8 +66,13 @@ public final class WindowsTray: TrayIcon {
         onToggleTrayMode: @escaping () -> Void,
         onQuit: @escaping () -> Void
     ) {
-        guard let hwnd, let menu = CreatePopupMenu() else { return }
+        guard !showingMenu, let hwnd, let menu = CreatePopupMenu() else { return }
+        showingMenu = true
+        defer { showingMenu = false }
         menuActions.removeAll()
+        menuToken &+= 1
+        if menuToken == 0 { menuToken = 1 }
+        let token = menuToken
         var nextID: UInt = 1
 
         func addItem(_ label: String, action: @escaping () -> Void) {
@@ -78,11 +97,14 @@ public final class WindowsTray: TrayIcon {
         GetCursorPos(&pt)
         SetForegroundWindow(hwnd)
         TrackPopupMenu(menu, Self.tpmRightButton, pt.x, pt.y, 0, hwnd, nil)
-        PostMessageW(hwnd, 0, 0, 0)
+        PostMessageW(hwnd, 0, 0, token)
         DestroyMenu(menu)
     }
 
     public func remove() {
+        menuActions.removeAll()
+        onToggle = nil
+        onSecondaryClick = nil
         if installed { _ = notify(Self.nimDelete); installed = false }
         if let hwnd { DestroyWindow(hwnd) }
         hwnd = nil
@@ -139,11 +161,13 @@ public final class WindowsTray: TrayIcon {
             case Self.wmRButtonUp, Self.wmContextMenu: onSecondaryClick?()
             default: break
             }
-        } else if msg == Self.wmCommand {
+        } else if msg == Self.wmCommand, (UInt(wParam) >> 16) == 0, lParam == 0 {
             let id = UInt(wParam) & 0xFFFF
             let action = menuActions[id]
             menuActions.removeAll()
             action?()
+        } else if msg == 0, menuToken != 0, lParam == menuToken {
+            menuActions.removeAll()
         } else if msg == taskbarCreated, taskbarCreated != 0 {
             installed = notify(Self.nimAdd)                 // Explorer restarted: the icon must be re-added
         }

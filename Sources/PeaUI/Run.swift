@@ -83,6 +83,7 @@ extension PeaUIApp {
         popover.pea-menu > contents { background: #2e302e; border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; padding: 4px; }
         popover.pea-menu button { color: #f0f0f0; padding: 5px 10px; border-radius: 5px; font-size: 12px; min-height: 0; }
         popover.pea-menu button:hover { background: rgba(255,255,255,0.12); }
+        popover.pea-menu separator { background: rgba(255,255,255,0.12); min-height: 1px; margin: 4px 6px; }
         popover.pea-menu label.pea-ver { color: rgba(255,255,255,0.45); padding: 4px 10px 2px 10px; font-size: 11px; }
         """
         gtk_css_provider_load_from_data(css, cssText, -1)
@@ -176,14 +177,25 @@ extension PeaUIApp {
         gtk_gesture_single_set_button(op(rclick), 3)
         let clipboard = services.clipboard as? GTKClipboard
         connect(rclick, "pressed", thunk: thunkPress, handler: { [unowned self] _, x, y, _ in
-            self.dismissContextMenu()
+            if let prev = self.contextMenu {
+                pea_popover_popdown(cast(prev, GtkWidget.self))
+            }
             let box = pea_menu_box()!
             let pop = pea_popover_new(area, box)!
-            self.contextMenu = Ptr(pop)
+            let popPtr = Ptr(pop)
+            self.contextMenu = popPtr
+
+            var unparented = false
+            connectOwned(pop, "closed", thunk: thunk0, handler: { [unowned self] in
+                if self.contextMenu == popPtr { self.contextMenu = nil }
+                guard !unparented else { return }
+                unparented = true
+                after(ms: 0) { gtk_widget_unparent(pop) }
+            } as V0)
 
             func addItem(_ title: String, _ action: @escaping () -> Void) {
                 let btn = pea_menu_button(title)!
-                connect(btn, "clicked", thunk: thunk0, handler: {
+                connectOwned(btn, "clicked", thunk: thunk0, handler: {
                     pea_popover_popdown(pop)
                     action()
                 } as V0)
@@ -196,6 +208,7 @@ extension PeaUIApp {
             if self.trayAvailable {
                 addItem(self.trayMode ? "Switch to Window" : "Move to Tray") { self.toggleTrayMode() }
             }
+            pea_box_append(box, pea_menu_separator())
             if let ver = AppVersion.current {
                 pea_box_append(box, pea_menu_label("Pea \(ver)"))
             }

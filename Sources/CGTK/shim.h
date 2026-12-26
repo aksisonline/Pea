@@ -46,3 +46,7 @@ static inline GtkWidget *pea_menu_label(const char *text) {
     gtk_widget_add_css_class(l, "pea-ver");
     return l;
 }
+
+static inline GtkWidget *pea_menu_separator(void) {
+    return gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+}

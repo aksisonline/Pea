@@ -61,8 +61,7 @@ public final class PeaUIApp {
 
     func dismissContextMenu() {
         if let m = contextMenu {
-            contextMenu = nil
-            gtk_widget_unparent(cast(m, GtkWidget.self))
+            pea_popover_popdown(cast(m, GtkWidget.self))
         }
     }
 

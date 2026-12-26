@@ -53,9 +53,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var popover: NSPopover?
     private var keyMonitor: Any?
     private var modelSub: AnyCancellable?
+    private var lastStatusState: (armed: Bool, working: Bool)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
+        UserDefaults.standard.removeObject(forKey: "NSStatusItem VisibleCC Item-0")   // stale "hidden" flag
         installMainMenu()
         Model.shared.start()
         modelSub = Model.shared.objectWillChange.sink { [weak self] _ in
@@ -80,10 +82,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 Task { @MainActor in Model.shared.reset() }
                 return nil
             }
-            if e.keyCode == 12, mods == .command {                       // ⌘Q (works in menu bar mode too)
-                Task { @MainActor in NSApp.terminate(nil) }
-                return nil
-            }
             return e
         }
     }
@@ -104,13 +102,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func toggleMode() {
         if Settings.menuBarMode {
             popover?.performClose(nil)
-            removeStatusItem()
-            Settings.menuBarMode = false
-            NSApp.setActivationPolicy(.regular)
-            showMainWindow()
+            // Defer popover/status-item teardown out of the triggering button or menu callback.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.removeStatusItem()
+                Settings.menuBarMode = false
+                NSApp.setActivationPolicy(.regular)
+                self.showMainWindow()
+            }
         } else {
             Settings.menuBarMode = true
-            mainWindow?.orderOut(nil)
+            mainWindow?.close()
+            mainWindow = nil
             NSApp.setActivationPolicy(.accessory)
             installStatusItem()
         }
@@ -134,6 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 backing: .buffered,
                 defer: false
             )
+            w.title = "Pea"
             w.isReleasedWhenClosed = false
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
@@ -158,7 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let button = item.button {
             button.target = self
             button.action = #selector(statusItemClicked(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.sendAction(on: [.leftMouseUp, .rightMouseDown])
         }
         let pop = NSPopover()
         pop.behavior = .transient
@@ -168,12 +172,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pop.contentViewController = makeRootController()
         statusItem = item
         popover = pop
+        lastStatusState = nil
         updateStatusIcon()
     }
 
     private func removeStatusItem() {
         popover?.performClose(nil)
         popover = nil
+        lastStatusState = nil
         if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
@@ -187,13 +193,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return false
         }()
         let working: Bool = { if case .working = Model.shared.phase { return true } else { return false } }()
+        if let prev = lastStatusState, prev.armed == armed, prev.working == working { return }
+        lastStatusState = (armed, working)
         button.image = MenuIcon.image(armed: armed, working: working)
         button.toolTip = armed ? "Link ready — click to download" : "Pea"
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
         let event = NSApp.currentEvent
-        let isRightClick = event?.type == .rightMouseUp || (event?.modifierFlags.contains(.control) ?? false)
+        let isRightClick = event?.type == .rightMouseDown || event?.type == .rightMouseUp
+            || (event?.modifierFlags.contains(.control) ?? false)
         if isRightClick {
             popover?.performClose(nil)
             let menu = makeContextMenu()
@@ -241,6 +250,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editMenu.addItem(pasteItem)
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
 
         NSApp.mainMenu = mainMenu
     }

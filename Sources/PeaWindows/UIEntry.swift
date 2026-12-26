@@ -28,8 +28,8 @@ func launchSharedUI(services: PlatformServices) {
             tray = t
             app.trayAvailable = true
             t.onToggle = { app.toggleWindow() }
-            t.onSecondaryClick = {
-                t.showContextMenu(
+            t.onSecondaryClick = { [weak t] in
+                t?.showContextMenu(
                     windowVisible: app.windowVisible,
                     trayMode: app.trayMode,
                     version: AppVersion.current,
@@ -39,9 +39,9 @@ func launchSharedUI(services: PlatformServices) {
                     onQuit: { app.quit() }
                 )
             }
-            app.observe {
-                t.isLit = app.isArmed
-                t.toolTip = app.isArmed ? "Link ready — click to download" : "Pea"
+            app.observe { [weak t] in
+                t?.update(isLit: app.isArmed,
+                          toolTip: app.isArmed ? "Link ready — click to download" : "Pea")
             }
         }
     }
