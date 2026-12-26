@@ -33,13 +33,13 @@ cp "$BIN" "$APP/Contents/MacOS/Pea"
 # (PEA_SKIP_TOOLS=1 skips this for quick dev builds; the app then falls back to tools on the system.)
 if [[ -z "$PEA_SKIP_TOOLS" ]]; then
   TOOLS=".tools-cache/macos"
-  if [[ $REFRESH_TOOLS == 1 || ! -x "$TOOLS/ffmpeg" || ! -x "$TOOLS/yt-dlp/yt-dlp_macos" ]]; then
+  if [[ $REFRESH_TOOLS == 1 || ! -x "$TOOLS/ffmpeg" || ! -x "$TOOLS/yt-dlp/yt-dlp_macos" || ! -s "$TOOLS/yt-dlp.version" || ! -s "$TOOLS/yt-dlp.sha256" ]]; then
     scripts/fetch-tools.sh macos "$TOOLS"
   fi
   mkdir -p "$APP/Contents/Resources/bin"
   rm -rf "$APP/Contents/Resources/bin/yt-dlp" "$APP/Contents/Resources/bin/yt-dlp.exe"
   cp -R "$TOOLS/yt-dlp" "$APP/Contents/Resources/bin/yt-dlp"
-  cp "$TOOLS/yt-dlp.version" "$TOOLS/ffmpeg" "$TOOLS/VERSIONS.txt" "$APP/Contents/Resources/bin/"
+  cp "$TOOLS/yt-dlp.version" "$TOOLS/yt-dlp.sha256" "$TOOLS/ffmpeg" "$TOOLS/VERSIONS.txt" "$APP/Contents/Resources/bin/"
   cp NOTICE.md LICENSE "$APP/Contents/Resources/"
 fi
 

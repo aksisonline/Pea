@@ -35,6 +35,12 @@ public enum YtDlp {
     /// YouTube clients tried in order; some formats 403 on one but not another.
     public static let clients: [String?] = [nil, "web_embedded"]
 
+    static func isYouTubeTarget(_ target: String) -> Bool {
+        if target.hasPrefix("ytsearch") { return true }
+        guard let url = URL(string: target) else { return false }
+        return Source.of(url).isYouTube
+    }
+
     /// The argument vector, verbatim (never a shell string). `windows` / `ffmpegLocation` default to the running OS;
     /// tests pass them explicitly. Quoting for CreateProcess happens later, in `WindowsCommandLine`.
     public static func arguments(_ job: Job, temp: String,
@@ -43,12 +49,14 @@ public enum YtDlp {
         var a = [
             "--no-playlist", "--no-warnings", "--quiet", "--progress", "--newline", "--no-simulate",
             "--embed-metadata",
-            "--concurrent-fragments", "8", "--http-chunk-size", "10M",
             "--progress-template",
             "download:PROG %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s",
             "--print", "after_move:filepath",
             "-P", downloads, "-P", "temp:" + temp, "-o", job.output,
         ]
+        if !job.original && isYouTubeTarget(job.target) {
+            a += ["--concurrent-fragments", "8", "--http-chunk-size", "10M"]
+        }
         if windows {
             // yt-dlp's stdout/stderr go through a pipe, where Python would use the ANSI code page and mangle non-ASCII
             // titles in the printed path and error lines. `--encoding` is what yt-dlp itself uses to encode what it writes.

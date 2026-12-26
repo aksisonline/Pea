@@ -5,7 +5,7 @@ set -e
 VER=${1:-0.1.0}
 cd "$(dirname "$0")/.."
 # yt-dlp and ffmpeg ship inside the package so nothing has to be installed.
-[ -x .tools-cache/linux/ffmpeg ] && [ -x .tools-cache/linux/yt-dlp/yt-dlp_linux ] || scripts/fetch-tools.sh linux .tools-cache/linux
+[ -x .tools-cache/linux/ffmpeg ] && [ -x .tools-cache/linux/yt-dlp/yt-dlp_linux ] && [ -s .tools-cache/linux/yt-dlp.version ] && [ -s .tools-cache/linux/yt-dlp.sha256 ] || scripts/fetch-tools.sh linux .tools-cache/linux
 docker build -t pea-linux docker
 mkdir -p dist
 docker run --rm -v "$PWD":/src -v pea-build:/build -w /src pea-linux bash -c "
@@ -16,8 +16,9 @@ docker run --rm -v "$PWD":/src -v pea-build:/build -w /src pea-linux bash -c "
   install -m755 /build/release/PeaLinux \$R/opt/pea/pea
   ln -s /opt/pea/pea \$R/usr/bin/pea
   cp -a .tools-cache/linux/yt-dlp \$R/opt/pea/tools/yt-dlp
+  chown -R root:root \$R/opt/pea/tools/yt-dlp
   install -m755 .tools-cache/linux/ffmpeg \$R/opt/pea/tools/
-  install -m644 .tools-cache/linux/yt-dlp.version .tools-cache/linux/VERSIONS.txt \$R/opt/pea/tools/
+  install -m644 .tools-cache/linux/yt-dlp.version .tools-cache/linux/yt-dlp.sha256 .tools-cache/linux/VERSIONS.txt \$R/opt/pea/tools/
   install -m644 NOTICE.md LICENSE \$R/opt/pea/
   printf '%s\n' '$VER' > \$R/opt/pea/VERSION
   install -m644 packaging/linux/pea.desktop \$R/usr/share/applications/

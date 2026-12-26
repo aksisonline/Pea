@@ -286,8 +286,9 @@ public final class Model {
             anim(.snappy) { phase = source.audioOnly ? .quality(url, .audio) : .kind(url) }
             return
         }
-        // Unknown site: if yt-dlp already extracted metadata, skip the direct-file HEAD probe.
-        if metaCache[url]?.title != nil {
+        // Unknown site: skip the direct-file HEAD probe only when yt-dlp matched a real (non-generic) extractor.
+        if let m = metaCache[url], m.title != nil,
+           let extractor = m.extractor?.lowercased(), extractor != "generic" {
             anim(.snappy) { phase = .kind(url) }
             return
         }
@@ -470,7 +471,7 @@ public final class Model {
             if out.isCertificateFailure {
                 fail(out.error); return
             }
-            if job.infoJSON != nil {
+            if job.infoJSON != nil && job.attempt == 0 {
                 await Tools.invalidateInfo(for: url)
                 guard gen == generation, !Task.isCancelled else { return }
                 job.infoJSON = nil

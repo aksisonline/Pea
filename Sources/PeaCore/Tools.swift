@@ -66,6 +66,119 @@ public enum Tools {
         #endif
     }()
 
+    static let ytDlpDirZipName: String = {
+        #if os(macOS)
+        return "yt-dlp_macos.zip"
+        #elseif os(Windows)
+        return "yt-dlp_win.zip"
+        #else
+        return "yt-dlp_linux.zip"
+        #endif
+    }()
+
+    static func parseYtDlpSHA256Sums(_ text: String, asset: String) -> String? {
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let parts = rawLine.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count >= 2 else { continue }
+            var name = String(parts[1])
+            if name.hasPrefix("*") { name.removeFirst() }
+            guard name == asset else { continue }
+            let hash = String(parts[0]).lowercased()
+            return SHA256.isValidHex(hash) ? hash : nil
+        }
+        return nil
+    }
+
+    static func extractZip(_ zip: URL, to destination: URL) async -> Bool {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        #if os(macOS)
+        if fm.isExecutableFile(atPath: "/usr/bin/ditto") {
+            return await captureData("/usr/bin/ditto", ["-x", "-k", zip.path, destination.path], timeout: 120) != nil
+        }
+        if let unzip = find("unzip") {
+            return await captureData(unzip, ["-q", "-o", zip.path, "-d", destination.path], timeout: 120) != nil
+        }
+        return false
+        #elseif os(Windows)
+        let env = ProcessInfo.processInfo.environment
+        let root = env.first { $0.key.caseInsensitiveCompare("SystemRoot") == .orderedSame }?.value
+            ?? env.first { $0.key.caseInsensitiveCompare("windir") == .orderedSame }?.value
+            ?? "C:\\Windows"
+        let tar = root + "\\System32\\tar.exe"
+        let zipNative = Platform.nativePath(zip)
+        let dstNative = Platform.nativePath(destination)
+        if fm.fileExists(atPath: tar),
+           await captureData(tar, ["-xf", zipNative, "-C", dstNative], timeout: 120) != nil {
+            return true
+        }
+        if let ps = find("powershell") ?? find("pwsh") {
+            let qZip = zipNative.replacingOccurrences(of: "'", with: "''")
+            let qDst = dstNative.replacingOccurrences(of: "'", with: "''")
+            let cmd = "Expand-Archive -LiteralPath '\(qZip)' -DestinationPath '\(qDst)' -Force"
+            return await captureData(ps, ["-NoProfile", "-NonInteractive", "-Command", cmd], timeout: 120) != nil
+        }
+        return false
+        #else
+        guard let unzip = find("unzip") else { return false }
+        return await captureData(unzip, ["-q", "-o", zip.path, "-d", destination.path], timeout: 120) != nil
+        #endif
+    }
+
+    /// Updates a `--onedir` yt-dlp installation by checking `SHA2-256SUMS` over GitHub's CDN redirect
+    /// (`yt-dlp -U` explicitly refuses to update unpackaged onedir builds).
+    static func updateYtDlpOnedir(targetDir: URL, exeName: String, hashFile: URL) async -> (updated: Bool, checkSucceeded: Bool) {
+        let base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+        let asset = ytDlpDirZipName
+        guard let sumsURL = URL(string: "\(base)/SHA2-256SUMS"),
+              let zipURL = URL(string: "\(base)/\(asset)")
+        else { return (false, false) }
+
+        var req = URLRequest(url: sumsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        guard let (sumsData, resp) = try? await HTTP.fetch(req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let expectedHash = parseYtDlpSHA256Sums(String(decoding: sumsData, as: UTF8.self), asset: asset)
+        else { return (false, false) }
+
+        let currentHash = (try? String(contentsOf: hashFile, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if currentHash == expectedHash && FileManager.default.fileExists(atPath: Platform.nativePath(targetDir.appendingPathComponent(exeName))) {
+            return (false, true)
+        }
+
+        let fm = FileManager.default
+        let tmpZip: URL
+        do {
+            (tmpZip, _) = try await HTTPDownload.run(zipURL) { _ in }
+        } catch {
+            return (false, false)
+        }
+        let zipFile = targetDir.deletingLastPathComponent().appendingPathComponent("yt-dlp-dl-\(UUID().uuidString.prefix(8)).zip")
+        defer { try? fm.removeItem(at: tmpZip); try? fm.removeItem(at: zipFile) }
+
+        guard (try? FileNames.move(tmpZip, to: zipFile)) != nil,
+              let actualHash = try? SHA256.fileHex(zipFile),
+              actualHash.lowercased() == expectedHash
+        else { return (false, false) }
+
+        let parent = targetDir.deletingLastPathComponent()
+        let suffix = UUID().uuidString.prefix(8)
+        let extracted = parent.appendingPathComponent("yt-dlp-dir.tmp-\(suffix)", isDirectory: true)
+        defer { try? fm.removeItem(at: extracted) }
+
+        guard await extractZip(zipFile, to: extracted) else { return (false, false) }
+        let newExe = extracted.appendingPathComponent(exeName)
+        guard fm.fileExists(atPath: newExe.path) else { return (false, false) }
+        #if !os(Windows)
+        _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: newExe.path)
+        #endif
+
+        guard YtDlpRefresher.swapDirectory(from: extracted, to: targetDir) else { return (false, false) }
+        try? (expectedHash + "\n").write(to: hashFile, atomically: true, encoding: .utf8)
+        return (true, true)
+    }
+
     static func resolveYtDlp(
         updatedDir: URL,
         bundledDirs: [String],
@@ -221,7 +334,7 @@ public enum Tools {
         }
         guard let info = await infoCache.fetch(url) else { return Meta() }
         let art = await info.thumbnail.asyncFlatMap { await image($0) }
-        return Meta(title: info.title, art: art)
+        return Meta(title: info.title, art: art, extractor: info.extractor)
     }
 
     /// Spotify can't be downloaded directly; read the track's title + artist from its public page.
@@ -329,6 +442,7 @@ actor InfoCache {
         let title: String?
         let thumbnail: URL?
         let jsonPath: String?
+        let extractor: String?
     }
 
     private struct Entry: Sendable {
@@ -345,6 +459,7 @@ actor InfoCache {
 
     private var entries: [URL: Entry] = [:]
     private var inFlight: [URL: Task<Entry?, Never>] = [:]
+    private var invalidationGen: [URL: Int] = [:]
 
     init(
         runExtract: @escaping @Sendable (URL) async -> String? = { url in
@@ -371,7 +486,8 @@ actor InfoCache {
         if let existing = inFlight[url] {
             return await existing.value?.info
         }
-        let task = Task { await self.performFetch(url) }
+        let gen = invalidationGen[url, default: 0]
+        let task = Task { await self.performFetch(url, expectedGen: gen) }
         inFlight[url] = task
         return await task.value?.info
     }
@@ -389,6 +505,7 @@ actor InfoCache {
     }
 
     func invalidate(_ url: URL) {
+        invalidationGen[url, default: 0] += 1
         if let removed = entries.removeValue(forKey: url), let p = removed.info.jsonPath {
             try? FileManager.default.removeItem(atPath: p)
         }
@@ -405,27 +522,33 @@ actor InfoCache {
         }
     }
 
-    private func performFetch(_ url: URL) async -> Entry? {
+    private func performFetch(_ url: URL, expectedGen: Int) async -> Entry? {
         defer { inFlight[url] = nil }
         guard let raw = await runExtract(url) else { return nil }
-        guard let firstLine = raw.split(whereSeparator: \.isNewline).first.map(String.init),
-              !firstLine.isEmpty,
-              let data = firstLine.data(using: .utf8),
+        guard let jsonLine = raw.split(whereSeparator: \.isNewline)
+                .map({ String($0).trimmingCharacters(in: .whitespaces) })
+                .first(where: { $0.hasPrefix("{") }),
+              let data = jsonLine.data(using: .utf8),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else { return nil }
 
-        let title = obj["title"] as? String
+        let rawTitle = (obj["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (rawTitle?.isEmpty == false) ? rawTitle : nil
         let thumbnail = (obj["thumbnail"] as? String).flatMap { URL(string: $0) }
-        let playable = obj["formats"] != nil || obj["url"] != nil || obj["requested_formats"] != nil
+        let extractor = (obj["extractor_key"] as? String) ?? (obj["extractor"] as? String)
+        let type = obj["_type"] as? String
+        let playable = (type == nil || type == "video")
+            && (obj["formats"] != nil || obj["url"] != nil || obj["requested_formats"] != nil)
+
         var jsonPath: String?
-        if playable {
+        if playable && invalidationGen[url, default: 0] == expectedGen {
             let outURL = tempDir.appendingPathComponent("pea-info-\(UUID().uuidString.prefix(12)).json")
             if (try? data.write(to: outURL, options: .atomic)) != nil {
                 jsonPath = outURL.path
             }
         }
-        let entry = Entry(info: CachedInfo(title: title, thumbnail: thumbnail, jsonPath: jsonPath), createdAt: now())
-        if jsonPath != nil {
+        let entry = Entry(info: CachedInfo(title: title, thumbnail: thumbnail, jsonPath: jsonPath, extractor: extractor), createdAt: now())
+        if jsonPath != nil && invalidationGen[url, default: 0] == expectedGen {
             if let old = entries.removeValue(forKey: url), let p = old.info.jsonPath {
                 try? FileManager.default.removeItem(atPath: p)
             }
@@ -458,6 +581,10 @@ actor YtDlpRefresher {
         let dir: String
         let exe: String
         let versionFile: String?
+        let sha256File: String?
+        init(dir: String, exe: String, versionFile: String? = nil, sha256File: String? = nil) {
+            self.dir = dir; self.exe = exe; self.versionFile = versionFile; self.sha256File = sha256File
+        }
     }
 
     static let dailyInterval: TimeInterval = 86_400
@@ -470,6 +597,7 @@ actor YtDlpRefresher {
     private let dirExeName: String
     private let runVersion: @Sendable (String) async -> String?
     private let runUpdate: @Sendable (String) async -> String?
+    private let runDirUpdate: @Sendable (URL, String, URL) async -> (updated: Bool, checkSucceeded: Bool)
     private let copyFile: @Sendable (String, String) -> Bool
     private let copyDirectory: @Sendable (String, URL) -> Bool
     private let fileExists: @Sendable (String) -> Bool
@@ -477,6 +605,29 @@ actor YtDlpRefresher {
 
     private var inFlight: (task: Task<Bool, Never>, forced: Bool)?
     private var lastForcedAttempt: Date?
+
+    static func swapDirectory(from src: URL, to dst: URL) -> Bool {
+        let fm = FileManager.default
+        let parent = dst.deletingLastPathComponent()
+        let backup = parent.appendingPathComponent("yt-dlp-dir.old-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        var hadOld = false
+        if fm.fileExists(atPath: dst.path) {
+            do {
+                try fm.moveItem(at: dst, to: backup)
+                hadOld = true
+            } catch {
+                return false
+            }
+        }
+        do {
+            try fm.moveItem(at: src, to: dst)
+            if hadOld { try? fm.removeItem(at: backup) }
+            return true
+        } catch {
+            if hadOld { try? fm.moveItem(at: backup, to: dst) }
+            return false
+        }
+    }
 
     init(
         bundledPath: @escaping @Sendable () -> String? = {
@@ -493,7 +644,13 @@ actor YtDlpRefresher {
                 let exe = Platform.join(dir, exeName)
                 if exists(exe) {
                     let vf = Platform.join(base, "yt-dlp.version")
-                    return BundledDir(dir: dir, exe: exe, versionFile: FileManager.default.fileExists(atPath: vf) ? vf : nil)
+                    let sf = Platform.join(base, "yt-dlp.sha256")
+                    return BundledDir(
+                        dir: dir,
+                        exe: exe,
+                        versionFile: FileManager.default.fileExists(atPath: vf) ? vf : nil,
+                        sha256File: FileManager.default.fileExists(atPath: sf) ? sf : nil
+                    )
                 }
             }
             return nil
@@ -503,6 +660,9 @@ actor YtDlpRefresher {
         dirExeName: String = Tools.ytDlpDirExeName,
         runVersion: @escaping @Sendable (String) async -> String? = { await Tools.capture($0, ["--version"], timeout: 30) },
         runUpdate: @escaping @Sendable (String) async -> String? = { await Tools.captureYtDlp($0, ["-U", "--no-warnings"], timeout: 120) },
+        runDirUpdate: @escaping @Sendable (URL, String, URL) async -> (updated: Bool, checkSucceeded: Bool) = {
+            await Tools.updateYtDlpOnedir(targetDir: $0, exeName: $1, hashFile: $2)
+        },
         copyFile: @escaping @Sendable (String, String) -> Bool = { src, dst in
             let fm = FileManager.default
             try? fm.removeItem(atPath: dst)
@@ -511,9 +671,7 @@ actor YtDlpRefresher {
         copyDirectory: @escaping @Sendable (String, URL) -> Bool = { src, dst in
             let fm = FileManager.default
             let parent = dst.deletingLastPathComponent()
-            let suffix = UUID().uuidString.prefix(8)
-            let tmp = parent.appendingPathComponent("yt-dlp-dir.tmp-\(suffix)", isDirectory: true)
-            let backup = parent.appendingPathComponent("yt-dlp-dir.old-\(suffix)", isDirectory: true)
+            let tmp = parent.appendingPathComponent("yt-dlp-dir.tmp-\(UUID().uuidString.prefix(8))", isDirectory: true)
             try? fm.removeItem(at: tmp)
             do {
                 try fm.copyItem(at: URL(fileURLWithPath: src, isDirectory: true), to: tmp)
@@ -521,25 +679,9 @@ actor YtDlpRefresher {
                 try? fm.removeItem(at: tmp)
                 return false
             }
-            var hadOld = false
-            if fm.fileExists(atPath: dst.path) {
-                do {
-                    try fm.moveItem(at: dst, to: backup)
-                    hadOld = true
-                } catch {
-                    try? fm.removeItem(at: tmp)
-                    return false
-                }
-            }
-            do {
-                try fm.moveItem(at: tmp, to: dst)
-                if hadOld { try? fm.removeItem(at: backup) }
-                return true
-            } catch {
-                try? fm.removeItem(at: tmp)
-                if hadOld { try? fm.moveItem(at: backup, to: dst) }
-                return false
-            }
+            let ok = YtDlpRefresher.swapDirectory(from: tmp, to: dst)
+            if !ok { try? fm.removeItem(at: tmp) }
+            return ok
         },
         fileExists: @escaping @Sendable (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
         now: @escaping @Sendable () -> Date = { Date() }
@@ -551,6 +693,7 @@ actor YtDlpRefresher {
         self.dirExeName = dirExeName
         self.runVersion = runVersion
         self.runUpdate = runUpdate
+        self.runDirUpdate = runDirUpdate
         self.copyFile = copyFile
         self.copyDirectory = copyDirectory
         self.fileExists = fileExists
@@ -573,19 +716,23 @@ actor YtDlpRefresher {
         let fm = FileManager.default
         let dir = dirURL()
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.cleanupTempDirs(in: dir)
 
         let copy: String
         let initial: String
         var upgradedFromBundle = false
+        let isOnedir: Bool
+        let targetDir = dir.appendingPathComponent("yt-dlp-dir", isDirectory: true)
+        let hashFile = dir.appendingPathComponent("yt-dlp-dir.sha256")
 
         if let bdir = bundledDir() {
-            let targetDir = dir.appendingPathComponent("yt-dlp-dir", isDirectory: true)
+            isOnedir = true
             copy = Platform.nativePath(targetDir.appendingPathComponent(dirExeName))
             let versionFromFile = bdir.versionFile.flatMap {
                 try? String(contentsOfFile: $0, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
             }
             let shipped: String
-            if let vf = versionFromFile, !vf.isEmpty {
+            if let vf = versionFromFile, AppVersion.parse(vf) != nil {
                 shipped = vf
             } else {
                 shipped = await runVersion(bdir.exe) ?? ""
@@ -594,9 +741,17 @@ actor YtDlpRefresher {
             initial = hadCopy ? (await runVersion(copy) ?? "") : ""
             if !hadCopy || initial.isEmpty || (!shipped.isEmpty && AppVersion.isNewer(shipped, than: initial)) {
                 if copyDirectory(bdir.dir, targetDir) {
+                    if let sf = bdir.sha256File,
+                       let h = try? String(contentsOfFile: sf, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       SHA256.isValidHex(h) {
+                        try? (h + "\n").write(to: hashFile, atomically: true, encoding: .utf8)
+                    } else {
+                        try? fm.removeItem(at: hashFile)
+                    }
                     // Warm once after copying so macOS XProtect/dyld cache is hot before the first user download.
-                    let warmed = await runVersion(copy) ?? shipped
-                    upgradedFromBundle = !warmed.isEmpty && (initial.isEmpty || AppVersion.isNewer(warmed, than: initial))
+                    if let warmed = await runVersion(copy), !warmed.isEmpty {
+                        upgradedFromBundle = initial.isEmpty || AppVersion.isNewer(warmed, than: initial)
+                    }
                     Self.removeLegacySingleFile(in: dir)
                 }
             } else {
@@ -604,6 +759,7 @@ actor YtDlpRefresher {
             }
             guard fileExists(copy) else { return false }
         } else {
+            isOnedir = false
             guard let bundled = bundledPath() else { return false }
             copy = Platform.nativePath(dir.appendingPathComponent(copyName))
             let shipped = await runVersion(bundled) ?? ""
@@ -630,17 +786,36 @@ actor YtDlpRefresher {
             return upgradedFromBundle
         }
 
-        let updated = await runUpdate(copy)
-        guard updated != nil else { return upgradedFromBundle }
-
-        fm.createFile(atPath: stamp, contents: Data())
-        try? fm.setAttributes([.modificationDate: currentTime], ofItemAtPath: stamp)
-
-        let after = await runVersion(copy) ?? ""
-        if !after.isEmpty && (initial.isEmpty || AppVersion.isNewer(after, than: initial)) {
-            return true
+        if isOnedir {
+            let outcome = await runDirUpdate(targetDir, dirExeName, hashFile)
+            guard outcome.checkSucceeded else { return upgradedFromBundle }
+            fm.createFile(atPath: stamp, contents: Data())
+            try? fm.setAttributes([.modificationDate: currentTime], ofItemAtPath: stamp)
+            guard outcome.updated else { return upgradedFromBundle }
+            let after = await runVersion(copy) ?? ""
+            if !after.isEmpty && (initial.isEmpty || AppVersion.isNewer(after, than: initial)) {
+                return true
+            }
+            return upgradedFromBundle
+        } else {
+            let updated = await runUpdate(copy)
+            guard updated != nil else { return upgradedFromBundle }
+            fm.createFile(atPath: stamp, contents: Data())
+            try? fm.setAttributes([.modificationDate: currentTime], ofItemAtPath: stamp)
+            let after = await runVersion(copy) ?? ""
+            if !after.isEmpty && (initial.isEmpty || AppVersion.isNewer(after, than: initial)) {
+                return true
+            }
+            return upgradedFromBundle
         }
-        return upgradedFromBundle
+    }
+
+    private static func cleanupTempDirs(in dir: URL) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
+        for name in names where name.hasPrefix("yt-dlp-dir.tmp-") || name.hasPrefix("yt-dlp-dir.old-") || name.hasPrefix("yt-dlp-dl-") {
+            try? fm.removeItem(at: dir.appendingPathComponent(name))
+        }
     }
 
     private static func removeLegacySingleFile(in dir: URL) {
