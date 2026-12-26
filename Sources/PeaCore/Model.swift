@@ -12,7 +12,7 @@ public final class Model {
     public private(set) var phase: Phase = .idle { didSet { onChange?(); schedulePendingUpdateIfIdle() } }
     public private(set) var progress: Double? { didSet { onChange?() } }
     /// A fresh, downloadable link on the clipboard: lights the circle up.
-    public private(set) var suggestion: Suggestion? { didSet { onChange?() } }
+    public private(set) var suggestion: Suggestion? { didSet { onChange?(); schedulePendingUpdateIfIdle() } }
     /// Any link on the clipboard while idle, even one that was dismissed or never auto-detected.
     public private(set) var hint: Suggestion? { didSet { onChange?() } }
     public private(set) var currentSource: Source? { didSet { onChange?() } }
@@ -71,9 +71,9 @@ public final class Model {
     public func start() {
         guard monitor == nil else { return }
         maintenance = Task { [weak self] in
-            await AppUpdater.shared.cleanupStaleUpdates()
             await Tools.refreshYtDlp()
             try? await Task.sleep(nanoseconds: 5_000_000_000)
+            await AppUpdater.shared.cleanupStaleUpdates()
             while !Task.isCancelled {
                 await self?.checkForAppUpdate()
                 try? await Task.sleep(nanoseconds: 21_600_000_000_000)   // 6 hours
@@ -98,7 +98,7 @@ public final class Model {
     private func schedulePendingUpdateIfIdle() {
         updateRestartTask?.cancel()
         updateRestartTask = nil
-        guard !applyingUpdate, pendingUpdate != nil, onRequestTerminate != nil, case .idle = phase else { return }
+        guard !applyingUpdate, pendingUpdate != nil, onRequestTerminate != nil, suggestion == nil, case .idle = phase else { return }
         let delay: UInt64 = isAppActive() ? 6_000_000_000 : 3_000_000_000
         updateRestartTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delay)
@@ -108,7 +108,7 @@ public final class Model {
     }
 
     private func applyPendingUpdateNow() {
-        guard !applyingUpdate, case .idle = phase,
+        guard !applyingUpdate, suggestion == nil, case .idle = phase,
               let staged = pendingUpdate, let terminate = onRequestTerminate else { return }
         applyingUpdate = true
         if AppUpdater.shared.applyAndLaunchHelper(staged) {
@@ -459,12 +459,15 @@ public final class Model {
             if out.status == 0, let path = out.path, FileManager.default.fileExists(atPath: path) {
                 succeed(URL(fileURLWithPath: path)); return
             }
+            if out.isCertificateFailure {
+                fail(out.error); return
+            }
             firstError = firstError ?? out.error
-            if !refreshedYtDlp && job.attempt == 0 && !Certificates.isFailure(out.error) {
+            if !refreshedYtDlp && job.attempt == 0 {
                 refreshedYtDlp = true
                 let updated = await Tools.refreshYtDlp(force: true)
                 guard gen == generation, !Task.isCancelled else { return }
-                if updated { progress = nil; continue }
+                if updated { firstError = nil; progress = nil; continue }
             }
             // Any failure may be one YouTube client's quirk (403, bot check, missing format), so try the next client.
             if isYouTube && !job.original && job.attempt + 1 < YtDlp.clients.count {

@@ -37,7 +37,7 @@ jobs:
           INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             VER="${TAG#v}"
             echo "should_release=true" >> "$GITHUB_OUTPUT"
@@ -46,7 +46,7 @@ jobs:
             exit 0
           fi
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "$INPUT_VERSION" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_VERSION" ]; then
             VER="${INPUT_VERSION#v}"
             TAG="v${VER}"
             echo "should_release=true" >> "$GITHUB_OUTPUT"
@@ -55,19 +55,19 @@ jobs:
             exit 0
           fi
 
-          if [ -n "$(git tag --points-at HEAD 'v[0-9]*.[0-9]*.[0-9]*')" ]; then
+          if [ -n "$(git tag --points-at HEAD 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)" ]; then
             echo "HEAD already has a release tag; skipping."
             echo "should_release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          LATEST=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname | grep -v -- '-' | head -n1 || true)
+          LATEST=$(git tag --list 'v*' --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
           if [ -z "$LATEST" ]; then
             TAG="v1.0.0"
           else
-            if [ "${{ github.event_name }}" = "push" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "push" ]; then
               CHANGED=$(git diff "$LATEST"..HEAD --name-only -- \
-                Sources/ Package.swift bundle.sh scripts/ packaging/ assets/ .github/workflows/release.yml || true)
+                Sources/ Package.swift bundle.sh scripts/ packaging/ assets/ docker/ LICENSE NOTICE.md .github/workflows/release.yml || true)
               if [ -z "$CHANGED" ]; then
                 echo "No release-relevant changes since $LATEST; skipping."
                 echo "should_release=false" >> "$GITHUB_OUTPUT"
@@ -81,11 +81,11 @@ jobs:
             PATCH=$(echo "$BASE" | cut -d. -f3)
             COMMITS=$(git log "${LATEST}..HEAD" --format=%s)
             if echo "$COMMITS" | grep -qE '\[major\]( \(#[0-9]+\))?$'; then
-              TAG="v$((MAJOR + 1)).0.0"
+              TAG="v$((10#$MAJOR + 1)).0.0"
             elif echo "$COMMITS" | grep -qE '\[minor\]( \(#[0-9]+\))?$'; then
-              TAG="v${MAJOR}.$((MINOR + 1)).0"
+              TAG="v$((10#$MAJOR)).$((10#$MINOR + 1)).0"
             else
-              TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+              TAG="v$((10#$MAJOR)).$((10#$MINOR)).$((10#$PATCH + 1))"
             fi
           fi
 
@@ -195,6 +195,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la out
-          gh release create "$TAG" out/* --target "${{ github.sha }}" --title "Pea $VER" --generate-notes \
-            --notes-file <(printf 'Free, non-commercial and open source. Please only download what you have the right to keep (see NOTICE.md).\n') \
-            || gh release upload "$TAG" out/* --clobber
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/Pea-* out/SHA256SUMS.txt out/latest.json --clobber
+          else
+            gh release create "$TAG" out/Pea-* out/SHA256SUMS.txt out/latest.json \
+              --draft --target "${{ github.sha }}" --title "Pea $VER" --generate-notes \
+              --notes-file <(printf 'Free, non-commercial and open source. Please only download what you have the right to keep (see NOTICE.md).\n')
+            gh release edit "$TAG" --draft=false
+          fi

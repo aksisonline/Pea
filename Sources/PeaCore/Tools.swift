@@ -99,7 +99,7 @@ public enum Tools {
         let first = await attempt(system: system)
         guard first.certificateFailure else { return first.output }
         let second = await attempt(system: !system)
-        if !second.certificateFailure { Certificates.useSystem = !system }
+        if !second.certificateFailure && second.output != nil { Certificates.useSystem = !system }
         return second.output
     }
 
@@ -286,7 +286,7 @@ actor YtDlpRefresher {
     private let fileExists: @Sendable (String) -> Bool
     private let now: @Sendable () -> Date
 
-    private var inFlight: Task<Bool, Never>?
+    private var inFlight: (task: Task<Bool, Never>, forced: Bool)?
     private var lastForcedAttempt: Date?
 
     init(
@@ -318,19 +318,22 @@ actor YtDlpRefresher {
     }
 
     func refresh(force: Bool = false) async -> Bool {
-        if let existing = inFlight { return await existing.value }
+        if let existing = inFlight {
+            let result = await existing.task.value
+            if !force || existing.forced || result { return result }
+            if let next = inFlight { return await next.task.value }
+        }
         let task = Task { await self.perform(force: force) }
-        inFlight = task
-        let result = await task.value
-        inFlight = nil
-        return result
+        inFlight = (task, force)
+        return await task.value
     }
 
     private func perform(force: Bool) async -> Bool {
+        defer { inFlight = nil }
         let fm = FileManager.default
         guard let bundled = bundledPath() else { return false }
         let dir = dirURL()
-        let copy = dir.appendingPathComponent(copyName).path
+        let copy = Platform.nativePath(dir.appendingPathComponent(copyName))
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
         let shipped = await runVersion(bundled) ?? ""

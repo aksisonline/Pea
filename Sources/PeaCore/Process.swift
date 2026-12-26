@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import Darwin
+#endif
 
 /// What to run. Arguments are passed verbatim: no shell, no re-parsing on any OS.
 struct SpawnOptions {
@@ -33,14 +36,50 @@ enum ChildProcessFactory {
 
     /// Launches a child process that survives after Pea exits (used for self-update helpers).
     static func spawnDetached(executable: String, arguments: [String],
-                              environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+                              environment: [String: String] = ProcessInfo.processInfo.environment,
+                              currentDirectory: String? = nil) -> Bool {
         #if os(Windows)
-        return WinChild.spawnDetached(executable: executable, arguments: arguments, environment: environment)
+        return WinChild.spawnDetached(executable: executable, arguments: arguments,
+                                      environment: environment, currentDirectory: currentDirectory)
+        #elseif os(macOS)
+        var attr: posix_spawnattr_t? = nil
+        guard posix_spawnattr_init(&attr) == 0 else { return false }
+        defer { posix_spawnattr_destroy(&attr) }
+        guard posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID)) == 0 else { return false }
+
+        var actions: posix_spawn_file_actions_t? = nil
+        guard posix_spawn_file_actions_init(&actions) == 0 else { return false }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+        if let cwd = currentDirectory {
+            posix_spawn_file_actions_addchdir_np(&actions, cwd)
+        }
+
+        var argv = ([executable] + arguments).map { strdup($0) }
+        argv.append(nil)
+        defer { for p in argv { if let p { free(p) } } }
+
+        var envp = environment.map { strdup("\($0.key)=\($0.value)") }
+        envp.append(nil)
+        defer { for p in envp { if let p { free(p) } } }
+
+        var pid: pid_t = 0
+        let rc = executable.withCString { exe in
+            argv.withUnsafeMutableBufferPointer { av in
+                envp.withUnsafeMutableBufferPointer { ev in
+                    posix_spawn(&pid, exe, &actions, &attr, av.baseAddress, ev.baseAddress)
+                }
+            }
+        }
+        return rc == 0
         #else
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = arguments
         p.environment = environment
+        if let cwd = currentDirectory { p.currentDirectoryURL = URL(fileURLWithPath: cwd, isDirectory: true) }
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice

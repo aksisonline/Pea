@@ -66,6 +66,7 @@ enum Certificates {
                 .base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
             pem += "\n-----BEGIN CERTIFICATE-----\n\(body)\n-----END CERTIFICATE-----\n"
         }
+        guard !pem.isEmpty else { return nil }
         let out = Platform.supportDirectory.appendingPathComponent("system-certs.pem")
         do {
             try FileManager.default.createDirectory(at: Platform.supportDirectory, withIntermediateDirectories: true)
@@ -74,11 +75,12 @@ enum Certificates {
         return out.path
     }
 
-    /// The Keychain also holds certificates nobody trusts; keep only those macOS itself accepts.
+    /// The Keychain also holds certificates nobody trusts; keep only those macOS itself accepts for SSL.
     private static func isTrusted(_ certificate: SecCertificate) -> Bool {
         var trust: SecTrust?
-        guard SecTrustCreateWithCertificates(certificate, SecPolicyCreateBasicX509(), &trust) == errSecSuccess,
+        guard SecTrustCreateWithCertificates(certificate, SecPolicyCreateSSL(true, nil), &trust) == errSecSuccess,
               let trust else { return false }
+        SecTrustSetNetworkFetchAllowed(trust, false)
         return SecTrustEvaluateWithError(trust, nil)
     }
     #endif

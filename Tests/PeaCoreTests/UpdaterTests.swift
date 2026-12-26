@@ -39,6 +39,9 @@ final class AppVersionTests: XCTestCase {
         XCTAssertTrue(AppVersion.isNewer("2026.12.12", than: "2026.12.9"))
         XCTAssertFalse(AppVersion.isNewer("1.0.1", than: "1.0.1"))
         XCTAssertFalse(AppVersion.isNewer("1.0.0", than: "1.0.1"))
+        XCTAssertFalse(AppVersion.isNewer("z", than: "1.0.1"))
+        XCTAssertFalse(AppVersion.isNewer("../../evil", than: "1.0.1"))
+        XCTAssertFalse(AppVersion.isNewer("1.1.0", than: "bad"))
     }
 
     func testReleaseVersionFiltering() {
@@ -75,10 +78,26 @@ final class UpdaterManifestTests: XCTestCase {
         XCTAssertEqual(m.assets["Pea-macOS.zip"]?.url, nil)
         XCTAssertEqual(m.assets["Pea-windows-x64-setup.exe"]?.url, "https://example.test/setup.exe")
 
+        XCTAssertTrue(AppUpdater.isSafeTag("v1.1.0"))
+        XCTAssertTrue(AppUpdater.isSafeTag("v1.1.0-beta.1+build.2"))
+        XCTAssertFalse(AppUpdater.isSafeTag(""))
+        XCTAssertFalse(AppUpdater.isSafeTag("../x"))
+        XCTAssertFalse(AppUpdater.isSafeTag("v1/x"))
+        XCTAssertFalse(AppUpdater.isSafeTag("v1?a=1"))
+
         XCTAssertTrue(AppUpdater.macUpdateScript.contains("trap '' HUP"))
-        XCTAssertTrue(AppUpdater.macUpdateScript.contains("/usr/bin/open \"$target\""))
+        XCTAssertTrue(AppUpdater.macUpdateScript.contains("if kill -0 \"$pid\" 2>/dev/null; then exit 1; fi"))
+        XCTAssertTrue(AppUpdater.macUpdateScript.contains("rm -rf \"$target\""))
+        XCTAssertTrue(AppUpdater.macUpdateScript.contains("/usr/bin/open -n \"$target\""))
+        XCTAssertTrue(AppUpdater.windowsInstallerBatch.contains("cd /d \"%TEMP%\""))
+        XCTAssertTrue(AppUpdater.windowsInstallerBatch.contains("PEA_UPD_PID"))
         XCTAssertTrue(AppUpdater.windowsInstallerBatch.contains("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"))
+        XCTAssertTrue(AppUpdater.windowsInstallerBatch.contains("start \"\" /D \"%PEA_UPD_INSTALLDIR%\""))
+        XCTAssertTrue(AppUpdater.windowsPortableBatch.contains("cd /d \"%TEMP%\""))
+        XCTAssertTrue(AppUpdater.windowsPortableBatch.contains("/R:10 /W:1"))
         XCTAssertTrue(AppUpdater.windowsPortableBatch.contains("robocopy"))
+        XCTAssertEqual(AppUpdater.trimTrailingBackslashes("C:\\Pea\\"), "C:\\Pea")
+        XCTAssertEqual(AppUpdater.trimTrailingBackslashes("C:\\"), "C:\\")
     }
 }
 
@@ -168,5 +187,42 @@ final class YtDlpRefresherTests: XCTestCase {
         let r6 = await refresher.refresh(force: true)
         XCTAssertFalse(r6)
         XCTAssertEqual(state.calls(), 4)
+    }
+
+    func testForcedRefreshStillRunsWhenCoalescedWithSkippedNonForcedRefresh() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pea-ref-coal-" + UUID().uuidString.prefix(8))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let copy = dir.appendingPathComponent("yt-dlp")
+        let stamp = dir.appendingPathComponent(".last-update")
+        try Data("bin".utf8).write(to: copy)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        FileManager.default.createFile(atPath: stamp.path, contents: Data())
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: stamp.path)
+
+        let state = CounterBox()
+        state.clock = now
+        state.setUpdate(result: "ok", next: "2026.12.12")
+        let refresher = YtDlpRefresher(
+            bundledPath: { "/bundled/yt-dlp" },
+            dirURL: { dir },
+            copyName: "yt-dlp",
+            runVersion: { _ in
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                return state.readVersion()
+            },
+            runUpdate: { _ in state.performUpdate() },
+            copyFile: { _, _ in true },
+            fileExists: { FileManager.default.fileExists(atPath: $0) },
+            now: { state.readNow() }
+        )
+
+        async let nonForced = refresher.refresh(force: false)
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        async let forced = refresher.refresh(force: true)
+        let (r1, r2) = await (nonForced, forced)
+        XCTAssertFalse(r1)
+        XCTAssertTrue(r2)
+        XCTAssertEqual(state.calls(), 1)
     }
 }

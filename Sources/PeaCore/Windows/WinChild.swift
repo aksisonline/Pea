@@ -9,7 +9,6 @@ import WinSDK
 // Constants are spelled out as literals so we don't depend on how WinSDK imports each macro.
 
 private let kCreateSuspended: DWORD = 0x0000_0004
-private let kDetachedProcess: DWORD = 0x0000_0008
 private let kCreateNewProcessGroup: DWORD = 0x0000_0200
 private let kCreateUnicodeEnvironment: DWORD = 0x0000_0400
 private let kCreateNoWindow: DWORD = 0x0800_0000
@@ -181,17 +180,23 @@ final class WinChild: ChildProcess, @unchecked Sendable {
     }
 
     /// Starts a process outside any Job Object so it keeps running after Pea exits.
-    static func spawnDetached(executable: String, arguments: [String], environment: [String: String]) -> Bool {
+    static func spawnDetached(executable: String, arguments: [String], environment: [String: String],
+                              currentDirectory: String? = nil) -> Bool {
         var si = STARTUPINFOW()
         si.cb = DWORD(MemoryLayout<STARTUPINFOW>.size)
         var commandLine = Array(WindowsCommandLine.join([executable] + arguments).utf16) + [0]
         var env = WindowsCommandLine.environmentBlock(environment)
         var pi = PROCESS_INFORMATION()
-        let flags = kCreateUnicodeEnvironment | kCreateNoWindow | kDetachedProcess | kCreateNewProcessGroup
+        let flags = kCreateUnicodeEnvironment | kCreateNoWindow | kCreateNewProcessGroup
         let created: Bool = executable.withCString(encodedAs: UTF16.self) { app in
             commandLine.withUnsafeMutableBufferPointer { cmd in
                 env.withUnsafeMutableBufferPointer { envp in
-                    ok(CreateProcessW(app, cmd.baseAddress, nil, nil, false, flags, envp.baseAddress, nil, &si, &pi))
+                    if let cwd = currentDirectory {
+                        return cwd.withCString(encodedAs: UTF16.self) { dir in
+                            ok(CreateProcessW(app, cmd.baseAddress, nil, nil, false, flags, envp.baseAddress, dir, &si, &pi))
+                        }
+                    }
+                    return ok(CreateProcessW(app, cmd.baseAddress, nil, nil, false, flags, envp.baseAddress, nil, &si, &pi))
                 }
             }
         }

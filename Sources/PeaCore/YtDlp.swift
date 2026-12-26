@@ -22,8 +22,9 @@ public struct YtDlpOutcome: Sendable {
     public var status: Int32
     public var path: String?
     public var error: String?
-    public init(status: Int32, path: String? = nil, error: String? = nil) {
-        self.status = status; self.path = path; self.error = error
+    public var isCertificateFailure: Bool
+    public init(status: Int32, path: String? = nil, error: String? = nil, isCertificateFailure: Bool = false) {
+        self.status = status; self.path = path; self.error = error; self.isCertificateFailure = isCertificateFailure
     }
 }
 
@@ -109,8 +110,9 @@ public final class YtDlpRun: @unchecked Sendable {
         // The other set of roots: the computer's on an inspecting network, the built-in ones if that went wrong.
         var second = await attempt(job, systemCertificates: !system, onProgress: onProgress)
         if Certificates.isFailure(second.error) {
+            second.isCertificateFailure = true
             second.error = "This computer doesn’t trust the network’s certificate"
-        } else {
+        } else if !lock.withLock({ cancelled }) && second.error != "Couldn’t start yt-dlp" {
             Certificates.useSystem = !system
         }
         return second
