@@ -12,7 +12,8 @@ public protocol TrayIcon: AnyObject {
     var onToggle: (() -> Void)? { get set }
     /// Secondary click: show a menu (e.g. Quit) at the cursor, if the shell wants one.
     var onSecondaryClick: (() -> Void)? { get set }
-    func install()
+    @discardableResult
+    func install() -> Bool
     func remove()
 }
 

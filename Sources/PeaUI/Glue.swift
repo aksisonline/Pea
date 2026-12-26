@@ -30,6 +30,15 @@ func connect<T, F>(_ instance: some AnyGPtr, _ signal: String, thunk: F, handler
     g_signal_connect_data(instance.gp, signal, unsafeBitCast(thunk, to: GCallback.self), box, nil, GConnectFlags(rawValue: 0))
 }
 
+/// Connects `handler` to an ephemeral GObject signal, releasing the closure box when disconnected/destroyed.
+func connectOwned<T, F>(_ instance: some AnyGPtr, _ signal: String, thunk: F, handler: T) {
+    let box = Unmanaged.passRetained(Box(handler)).toOpaque()
+    let destroy: GClosureNotify = { data, _ in
+        if let data { Unmanaged<AnyObject>.fromOpaque(data).release() }
+    }
+    g_signal_connect_data(instance.gp, signal, unsafeBitCast(thunk, to: GCallback.self), box, destroy, GConnectFlags(rawValue: 0))
+}
+
 @inline(__always) func unbox<T>(_ u: Ptr?, _ t: T.Type) -> T {
     Unmanaged<Box<T>>.fromOpaque(u!).takeUnretainedValue().f
 }

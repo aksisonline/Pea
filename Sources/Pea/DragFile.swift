@@ -68,26 +68,3 @@ final class DragNSView: NSView, NSDraggingSource {
         if operation.contains(.move) { onMoved() }
     }
 }
-
-// MARK: Window
-
-/// Hidden title bar, fixed size, dark, draggable by its background. In menu bar mode the window just closes.
-struct WindowConfig: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let v = NSView()
-        DispatchQueue.main.async {
-            guard let w = v.window else { return }
-            if Settings.menuBarMode { w.close(); return }
-            w.titlebarAppearsTransparent = true
-            w.titleVisibility = .hidden
-            w.isMovableByWindowBackground = true
-            w.styleMask.insert(.fullSizeContentView)
-            w.styleMask.remove(.resizable)
-            w.standardWindowButton(.zoomButton)?.isEnabled = false
-            w.appearance = NSAppearance(named: .darkAqua)
-            w.center()
-        }
-        return v
-    }
-    func updateNSView(_ v: NSView, context: Context) {}
-}
