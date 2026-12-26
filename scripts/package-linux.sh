@@ -18,6 +18,7 @@ docker run --rm -v "$PWD":/src -v pea-build:/build -w /src pea-linux bash -c "
   install -m755 .tools-cache/linux/yt-dlp .tools-cache/linux/ffmpeg \$R/opt/pea/tools/
   install -m644 .tools-cache/linux/VERSIONS.txt \$R/opt/pea/tools/
   install -m644 NOTICE.md LICENSE \$R/opt/pea/
+  printf '%s\n' '$VER' > \$R/opt/pea/VERSION
   install -m644 packaging/linux/pea.desktop \$R/usr/share/applications/
   install -m644 packaging/linux/pea.svg \$R/usr/share/icons/hicolor/scalable/apps/
   cat > \$R/DEBIAN/control <<CTL

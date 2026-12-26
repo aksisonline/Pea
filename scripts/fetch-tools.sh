@@ -24,6 +24,8 @@ want=$(grep " $YT\$" "$TMP/SUMS" | cut -d' ' -f1)
 [ "$(sha256 "$TMP/$YT")" = "$want" ] || { echo "yt-dlp checksum mismatch" >&2; exit 1; }
 
 # --- ffmpeg: static builds. Pea only needs the ffmpeg binary (yt-dlp falls back to it when ffprobe is absent) ---
+FF_BIN="$OUT/$([ $OS = windows ] && echo ffmpeg.exe || echo ffmpeg)"
+if [ ! -x "$FF_BIN" ] && [ ! -f "$FF_BIN" ] || [ "${PEA_REFRESH_FFMPEG:-0}" = "1" ]; then
 case $OS in
   macos)
     for arch in arm64 amd64; do
@@ -53,8 +55,24 @@ case $OS in
     if [ -s "$TMP/ff.sha256" ]; then
       [ "$(sha256 "$TMP/ff.zip")" = "$(awk '{print tolower($1)}' "$TMP/ff.sha256")" ] || { echo "ffmpeg checksum mismatch" >&2; exit 1; }
     fi
-    unzip -q -j "$TMP/ff.zip" '*/bin/ffmpeg.exe' -d "$OUT" ;;
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q -j "$TMP/ff.zip" '*/bin/ffmpeg.exe' -d "$OUT"
+    else
+      mkdir "$TMP/ffw"
+      ZIP_WIN=$(command -v cygpath >/dev/null 2>&1 && cygpath -w "$TMP/ff.zip" || echo "$TMP/ff.zip")
+      DST_WIN=$(command -v cygpath >/dev/null 2>&1 && cygpath -w "$TMP/ffw" || echo "$TMP/ffw")
+      if [ -x /c/Windows/System32/tar.exe ]; then
+        /c/Windows/System32/tar.exe -xf "$ZIP_WIN" -C "$DST_WIN"
+      else
+        powershell.exe -NoProfile -NonInteractive -Command \
+          "Expand-Archive -LiteralPath '$ZIP_WIN' -DestinationPath '$DST_WIN' -Force"
+      fi
+      install -m755 "$(find "$TMP/ffw" -name ffmpeg.exe -type f | head -1)" "$OUT/ffmpeg.exe"
+    fi ;;
 esac
+else
+  echo "keeping cached $FF_BIN (set PEA_REFRESH_FFMPEG=1 to redownload)"
+fi
 install -m755 "$TMP/$YT" "$OUT/$([ $OS = windows ] && echo yt-dlp.exe || echo yt-dlp)"
 
 {

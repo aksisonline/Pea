@@ -89,6 +89,8 @@ extension Model: ObservableObject {
             case .quick: withAnimation(.easeInOut(duration: 0.35)) { body() }
             }
         }
+        m.isAppActive = { NSApp.isActive }
+        m.onRequestTerminate = { NSApp.terminate(nil) }
         return m
     }()
 }
