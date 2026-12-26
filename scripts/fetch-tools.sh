@@ -40,12 +40,28 @@ case $OS in
     lipo -create "$TMP/ff-arm64/ffmpeg" "$TMP/ff-amd64/ffmpeg" -output "$OUT/ffmpeg"
     chmod +x "$OUT/ffmpeg"; codesign --force --sign - "$OUT/ffmpeg" >/dev/null 2>&1 || true ;;
   linux)
-    dl https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz "$TMP/ff.tar.xz"
-    dl https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz.md5 "$TMP/ff.md5" || true
-    if [ -s "$TMP/ff.md5" ]; then
-      want=$(cut -d' ' -f1 "$TMP/ff.md5")
-      got=$( (command -v md5sum >/dev/null && md5sum "$TMP/ff.tar.xz" || md5 -r "$TMP/ff.tar.xz") | cut -d' ' -f1)
-      [ "$got" = "$want" ] || { echo "ffmpeg checksum mismatch" >&2; exit 1; }
+    FF_LINUX_NOTE="ffmpeg: static build from https://johnvansickle.com/ffmpeg (GPL-3.0+); source at https://johnvansickle.com/ffmpeg/release-source/"
+    ok=0
+    if dl https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz "$TMP/ff.tar.xz" \
+       && dl https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz.md5 "$TMP/ff.md5"; then
+      want=$(awk '{print $1}' "$TMP/ff.md5" | head -1)
+      got=$( (command -v md5sum >/dev/null && md5sum "$TMP/ff.tar.xz" || md5 -r "$TMP/ff.tar.xz") | awk '{print $1}')
+      if [ -n "$want" ] && [ "$got" = "$want" ]; then
+        ok=1
+      else
+        echo "warning: johnvansickle ffmpeg checksum mismatch (want=${want:-empty}, got=${got:-empty}, bytes=$(wc -c < "$TMP/ff.tar.xz" | tr -d ' '))" >&2
+      fi
+    fi
+    if [ "$ok" != "1" ]; then
+      echo "falling back to FFmpeg-Builds static Linux build" >&2
+      B=https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/latest/download
+      A=ffmpeg-master-latest-linux64-gpl.tar.xz
+      dl "$B/$A" "$TMP/ff.tar.xz"
+      dl "$B/checksums.sha256" "$TMP/ff.sha256"
+      want=$(awk -v name="$A" '$2 == name { print $1 }' "$TMP/ff.sha256" | head -1)
+      got=$(sha256 "$TMP/ff.tar.xz")
+      [ -n "$want" ] && [ "$got" = "$want" ] || { echo "ffmpeg fallback checksum mismatch (want=${want:-empty}, got=${got:-empty})" >&2; exit 1; }
+      FF_LINUX_NOTE="ffmpeg: static GPL build from https://github.com/FFmpeg-Builds/FFmpeg-Builds (GPL-3.0+); source at https://ffmpeg.org/download.html"
     fi
     mkdir "$TMP/ffx"; tar -xJf "$TMP/ff.tar.xz" -C "$TMP/ffx"
     install -m755 "$(find "$TMP/ffx" -name ffmpeg -type f | head -1)" "$OUT/ffmpeg" ;;
@@ -79,7 +95,7 @@ install -m755 "$TMP/$YT" "$OUT/$([ $OS = windows ] && echo yt-dlp.exe || echo yt
   echo "yt-dlp: $(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/yt-dlp/yt-dlp/releases/latest | sed 's|.*/||') https://github.com/yt-dlp/yt-dlp (Unlicense)"
   case $OS in
     macos)   echo "ffmpeg: static build from https://ffmpeg.martin-riedl.de (GPL-3.0+); source and build scripts are linked there. Universal (arm64 + x86_64)." ;;
-    linux)   echo "ffmpeg: static build from https://johnvansickle.com/ffmpeg (GPL-3.0+); source at https://johnvansickle.com/ffmpeg/release-source/" ;;
+    linux)   echo "${FF_LINUX_NOTE:-ffmpeg: static build from https://johnvansickle.com/ffmpeg (GPL-3.0+); source at https://johnvansickle.com/ffmpeg/release-source/}" ;;
     windows) echo "ffmpeg: essentials build from https://www.gyan.dev/ffmpeg/builds (GPL-3.0+); source at https://github.com/GyanD/codexffmpeg" ;;
   esac
 } > "$OUT/VERSIONS.txt"
